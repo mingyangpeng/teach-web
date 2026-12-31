@@ -4,6 +4,11 @@
 
 全部使用本机已有能力（textutil / pdftotext / pdftoppm / soffice / tesseract / Vision），
 不依赖外网、不上传任何教学资料。
+
+【跨平台部署说明】Linux 服务器需安装：
+- LibreOffice（提供 soffice）：doc/docx/表格/演示文档解析，apt install libreoffice-core
+- poppler（提供 pdftotext / pdftoppm）：PDF 文本提取与扫描版 OCR，apt install poppler-utils
+未安装时的降级链见 doc_html / doc_text / pdf_text 的回退实现。
 """
 
 import html
@@ -75,6 +80,19 @@ def run(cmd, timeout=90, input_bytes=None):
         return p.returncode, p.stdout, p.stderr
     except (OSError, subprocess.TimeoutExpired) as e:
         return -1, b"", str(e).encode("utf-8")
+
+
+def _run(cmd_list, timeout=90):
+    """回退链专用执行器：命令不存在（FileNotFoundError）或执行失败返回 None，
+    成功返回 stdout 字节串，便于调用方写成 `if _run(...) is None: 换下一个` 的回退链。"""
+    try:
+        p = subprocess.run(cmd_list, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=timeout)
+        if p.returncode != 0:
+            return None
+        return p.stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return None
 
 
 def decode_text(raw):
@@ -198,29 +216,85 @@ def _docx_html_zip(path):
     return "".join(lines)
 
 
+def _docx_text_zip(path):
+    """纯 Python 最后兜底：docx 是 zip，直接读 word/document.xml 去标签提取段落文本。"""
+    try:
+        with zipfile.ZipFile(path) as z:
+            xml = z.read("word/document.xml")
+        root = ET.fromstring(xml)
+    except Exception:
+        return ""
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    lines = []
+    for p in root.iter(ns + "p"):
+        txt = "".join(t.text or "" for t in p.iter(ns + "t"))
+        if txt.strip():
+            lines.append(txt)
+    return "\n".join(lines)
+
+
 def _textutil_convert(path, fmt="html"):
+    """textutil 转换（macOS 专属）；未安装或失败返回空串，交给回退链下一环。"""
     if not TOOLS["textutil"]:
         return ""
-    rc, out, _ = run([TOOLS["textutil"], "-convert", fmt, "-stdout", path], timeout=60)
-    return decode_text(out) if rc == 0 else ""
+    out = _run([TOOLS["textutil"], "-convert", fmt, "-stdout", path], timeout=60)
+    return decode_text(out) if out is not None else ""
 
 
-def _soffice_convert(path, tmpdir):
+def _soffice_convert(path, tmpdir, fmt="html"):
+    """soffice headless 转换（Linux 部署主通道）；未安装或失败返回空串。
+
+    outdir 为可写临时目录；soffice 产物文件名与输入文件 basename 同名（仅扩展名变化），
+    转换完成后读取产物返回，编码统一走 decode_text，样式/标签清洗由上层 sanitize_html 完成。
+    """
     if not TOOLS["soffice"]:
         return ""
     profile = os.path.join(tmpdir, "lo_profile")
     outdir = os.path.join(tmpdir, "out")
     os.makedirs(outdir, exist_ok=True)
-    cmd = [TOOLS["soffice"], "-env:UserInstallation=file://" + profile,
-           "--headless", "--convert-to", "html", "--outdir", outdir, path]
-    rc, _, _ = run(cmd, timeout=90)
-    if rc != 0:
+    out = _run([TOOLS["soffice"], "-env:UserInstallation=file://" + profile,
+                "--headless", "--convert-to", fmt, "--outdir", outdir, path],
+               timeout=90)
+    if out is None:
         return ""
+    ext = ".htm" if str(fmt).lower().startswith("html") else ".txt"
     for fn in os.listdir(outdir):
-        if fn.lower().endswith((".html", ".htm")):
+        if fn.lower().endswith(ext):
             with open(os.path.join(outdir, fn), "rb") as f:
                 return decode_text(f.read())
     return ""
+
+
+def doc_html(path, ext=""):
+    """doc/docx → html 回退链：textutil(macOS) → soffice(Linux) → docx 纯 Python 兜底 → 空串。
+
+    返回空串时上层应走 text 分支（doc_text）降级。
+    """
+    raw = _textutil_convert(path, "html")
+    if not raw:
+        tmpdir = tempfile.mkdtemp(prefix="docconv_")
+        try:
+            raw = _soffice_convert(path, tmpdir, "html")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    if not raw and ext == ".docx":
+        raw = _docx_html_zip(path)
+    return raw
+
+
+def doc_text(path, ext=""):
+    """doc/docx → 纯文本回退链：textutil -convert txt → soffice --convert-to txt:Text
+    → docx 纯 Python 兜底（zipfile 读 word/document.xml）→ 空串。"""
+    txt = _textutil_convert(path, "txt")
+    if not txt.strip():
+        tmpdir = tempfile.mkdtemp(prefix="docconv_")
+        try:
+            txt = _soffice_convert(path, tmpdir, "txt:Text")
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+    if not txt.strip() and ext == ".docx":
+        txt = _docx_text_zip(path)
+    return txt.strip()
 
 
 def _epub_html(path):
@@ -258,6 +332,9 @@ def _markdown_html(text):
     return "".join(out)
 
 
+POPPLER_HINT = "未安装 pdftotext（poppler），无法提取 PDF 文本；请安装：Linux `sudo apt install poppler-utils`，macOS `brew install poppler`"
+
+
 def pdf_text(path, max_chars=400000):
     if not TOOLS["pdftotext"]:
         return ""
@@ -275,6 +352,10 @@ def preview_file(path, name):
         res["message"] = "文件不存在"
         return res
     if e == ".pdf":
+        if not TOOLS["pdftotext"]:
+            res["kind"] = "pdf"
+            res["message"] = POPPLER_HINT
+            return res
         txt = pdf_text(path)
         res["kind"] = "pdf"
         res["text"] = txt
@@ -300,16 +381,14 @@ def preview_file(path, name):
         res["text"] = html_to_text(raw)
         return res
     if e in DOC_EXTS:
-        raw = _textutil_convert(path, "html")
-        if not raw and e == ".docx":
-            raw = _docx_html_zip(path)
+        raw = doc_html(path, e)
         if not raw:
-            tmpdir = tempfile.mkdtemp(prefix="docprev_")
-            try:
-                raw = _soffice_convert(path, tmpdir)
-            finally:
-                shutil.rmtree(tmpdir, ignore_errors=True)
-        if not raw:
+            # html 回退链全部失败 → 走 text 分支降级
+            txt = doc_text(path, e)
+            if txt:
+                res["html"] = "<pre class='doc-pre'>" + html.escape(txt) + "</pre>"
+                res["text"] = txt
+                return res
             res["message"] = "暂时无法解析该文档格式，请下载后查看"
             return res
         res["html"] = sanitize_html(raw)

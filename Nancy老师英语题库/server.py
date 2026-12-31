@@ -500,7 +500,16 @@ def course_doc_row(conn, mid):
 
 
 def course_doc_payload(row):
-    """materials 行 → /api/course/doc 响应体（与 /api/preview 同源解析）。"""
+    """materials 行 → /api/course/doc 响应体。
+
+    .pdf 不再走 pdftotext 文本流，直接返回原文件 URL（前端用 PDF.js 原版式渲染）；
+    .doc/.docx/.txt 与 /api/preview 同源解析，返回 {html, text}。
+    """
+    if doc_tools.ext_of(row["name"]) == ".pdf":
+        return {
+            "ok": True, "name": row["name"], "kind": "pdf",
+            "url": "/files/" + row["stored_name"],
+        }
     fp = os.path.join(UPLOAD_DIR, row["stored_name"])
     info = doc_tools.preview_file(fp, row["name"])
     return {

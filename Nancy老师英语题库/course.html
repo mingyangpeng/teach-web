@@ -257,6 +257,35 @@
   .ink-act:hover { background: #f1f5f9; }
   .ink-act.danger { color: #dc2626; }
 
+  /* ===== PDF 原版式阅读 ===== */
+  #pdf-reader { max-width: 860px; margin: 74px auto 60px; }
+  .pdf-page-wrap {
+    position: relative; background: var(--card);
+    border: 1px solid var(--border); border-radius: 10px;
+    box-shadow: var(--shadow-sm), 0 6px 20px rgba(16,24,40,.05);
+    margin-bottom: 12px; overflow: hidden;
+  }
+  .pdf-page-wrap canvas { display: block; }
+  .pdf-page-badge {
+    position: absolute; top: 8px; right: 10px; z-index: 2;
+    font-size: 12px; font-weight: 700; color: var(--text-muted);
+    background: rgba(255,255,255,.86); border: 1px solid var(--border);
+    border-radius: 999px; padding: 2px 10px; pointer-events: none;
+  }
+  .pdf-page-loading {
+    position: absolute; inset: 0; z-index: 1;
+    display: flex; align-items: center; justify-content: center;
+    color: var(--text-muted); font-size: 13px;
+  }
+  #pdf-progress {
+    position: fixed; top: 60px; left: 50%; transform: translateX(-50%);
+    z-index: 80; background: rgba(30,41,59,.92); color: #fff;
+    font-size: 13px; font-weight: 600; padding: 7px 16px;
+    border-radius: 999px; max-width: 86vw; text-align: center;
+    pointer-events: none;
+  }
+  #pdf-progress.hide { display: none; }
+
   /* Toast */
   #toast {
     position: fixed; bottom: 84px; left: 50%; transform: translate(-50%, 12px);
@@ -635,6 +664,7 @@
   }
   function openDoc(doc) {
     inkOff();
+    destroyPdf();
     state.mode = 'doc';
     state.docId = doc.id;
     state.docName = doc.name || ('文档 #' + doc.id);
@@ -649,6 +679,9 @@
 
     apiJSON('/api/course/doc?id=' + encodeURIComponent(doc.id)).then(function (d) {
       if (state.mode !== 'doc') return;
+      // 新契约：PDF 返回 {ok, name, kind:'pdf', url:'/files/<stored_name>'}，走原版式渲染
+      if (d.kind === 'pdf' && d.url) { openDocPdf(safeSrc(d.url) || String(d.url)); return; }
+      // 兼容旧契约：docx/txt 返回 {ok, name, html, text}
       pb.textContent = '';
       var page = el('div', 'reader-page');
       page.id = 'doc-page';
@@ -658,17 +691,7 @@
       $('tb-progress').textContent = '0%';
 
       // 恢复上次滚动位置
-      var pos = parseFloat(state.progress[progressKey('doc', doc.id)]);
-      if (!isNaN(pos) && pos > 0) {
-        setTimeout(function () {
-          var max = document.documentElement.scrollHeight - window.innerHeight;
-          if (max > 0) {
-            window.scrollTo({ top: max * Math.min(pos, 100) / 100, behavior: 'smooth' });
-            toast('已恢复到上次位置');
-          }
-        }, 120);
-        state.restored = true;
-      }
+      restoreDocScrollPos(120);
 
       // 滚动监听 + 800ms 防抖上报
       window.addEventListener('scroll', onDocScroll, { passive: true });
@@ -676,6 +699,19 @@
       pb.textContent = '';
       pb.appendChild(el('div', 'player-error', '文档加载失败：' + err.message));
     });
+  }
+  function restoreDocScrollPos(delay) {
+    var pos = parseFloat(state.progress[progressKey('doc', state.docId)]);
+    if (!isNaN(pos) && pos > 0) {
+      setTimeout(function () {
+        var max = document.documentElement.scrollHeight - window.innerHeight;
+        if (max > 0) {
+          window.scrollTo({ top: max * Math.min(pos, 100) / 100, behavior: 'smooth' });
+          toast('已恢复到上次位置');
+        }
+      }, delay || 120);
+      state.restored = true;
+    }
   }
   function currentDocPos() {
     var max = document.documentElement.scrollHeight - window.innerHeight;
@@ -691,13 +727,238 @@
   function onDocScroll() {
     if (state.mode !== 'doc') return;
     var p = currentDocPos();
-    $('tb-progress').textContent = p + '%';
+    // PDF 模式下追加「第 N/M 页」指示（连续滚动容器，pos% 逻辑不变）
+    $('tb-progress').textContent = p + '%' + pdfPageText();
     pushDocProgress();
   }
+
+  /* ================= PDF 原版式渲染（PDF.js 本地 vendor） ================= */
+  var pdfState = null;
+  var pdfJsPromise = null;
+
+  function loadPdfJs() {
+    if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+    if (pdfJsPromise) return pdfJsPromise;
+    pdfJsPromise = new Promise(function (resolve, reject) {
+      var s = document.createElement('script');
+      s.src = '/vendor/pdf.min.js';
+      s.onload = function () {
+        if (window.pdfjsLib) resolve(window.pdfjsLib);
+        else { pdfJsPromise = null; reject(new Error('pdfjsLib 未就绪')); }
+      };
+      s.onerror = function () { pdfJsPromise = null; reject(new Error('脚本 /vendor/pdf.min.js 加载失败')); };
+      document.head.appendChild(s);
+    });
+    return pdfJsPromise;
+  }
+
+  function destroyPdf() {
+    if (!pdfState) return;
+    var st = pdfState;
+    pdfState = null;
+    try { if (st.io) st.io.disconnect(); } catch (e) {}
+    Object.keys(st.tasks || {}).forEach(function (k) {
+      try { st.tasks[k].cancel(); } catch (e) {}
+    });
+    try { if (st.doc) st.doc.destroy(); } catch (e) {}
+    var bar = $('pdf-progress');
+    if (bar) bar.remove();
+  }
+
+  // 顶栏进度文案附加：根据滚动位置估算当前页
+  function pdfPageText() {
+    var st = pdfState;
+    if (!st || !st.numPages || !st.wraps || !st.wraps.length) return '';
+    if (st.offsetsDirty) {
+      st.offsets = st.wraps.map(function (w) {
+        return w.el.getBoundingClientRect().top + (window.scrollY || window.pageYOffset || 0);
+      });
+      st.offsetsDirty = false;
+    }
+    var anchor = (window.scrollY || window.pageYOffset || 0) + window.innerHeight * 0.4;
+    var cur = 1;
+    for (var i = 0; i < st.offsets.length; i++) {
+      if (st.offsets[i] <= anchor) cur = i + 1; else break;
+    }
+    st.curPage = cur;
+    return ' · 第 ' + cur + '/' + st.numPages + ' 页';
+  }
+
+  function pdfAttachObserver(st) {
+    if (st.io) st.io.disconnect();
+    // 视口内及前后约 2 页触发渲染；离屏页保留按首页比例估算的占位高度
+    st.io = new IntersectionObserver(function (entries) {
+      entries.forEach(function (en) {
+        if (en.isIntersecting) queuePdfRender(st, parseInt(en.target.getAttribute('data-idx'), 10));
+      });
+    }, { rootMargin: '250% 0px 250% 0px' });
+    st.wraps.forEach(function (w) { st.io.observe(w.el); });
+  }
+
+  function buildPdfWrap(st, idx) {
+    var wrap = el('div', 'pdf-page-wrap');
+    wrap.setAttribute('data-idx', String(idx));
+    var est = Math.round(st.container.clientWidth * st.baseRatio);
+    wrap.style.height = est + 'px';
+    var ph = el('div', 'pdf-page-loading', '第 ' + (idx + 1) + ' 页渲染中…');
+    wrap.appendChild(ph);
+    var badge = el('span', 'pdf-page-badge', '第 ' + (idx + 1) + ' 页 / 共 ' + st.numPages + ' 页');
+    wrap.appendChild(badge);
+    var canvas = document.createElement('canvas');
+    wrap.appendChild(canvas);
+    st.container.appendChild(wrap);
+    return { el: wrap, canvas: canvas, badge: badge, ph: ph };
+  }
+
+  function pdfShowBar(st) {
+    var done = Object.keys(st.done || {}).length;
+    st.bar.classList.remove('hide');
+    st.bar.textContent = '正在渲染 PDF… 第 ' + Math.min(done + 1, st.numPages) + '/' + st.numPages + ' 页';
+  }
+  function pdfHideBarIfIdle(st) {
+    if (!st.pending) st.bar.classList.add('hide');
+  }
+
+  function queuePdfRender(st, idx) {
+    if (!st || !st.doc || !(idx >= 0) || idx >= st.numPages || st.rendered[idx]) return;
+    st.rendered[idx] = true;
+    st.pending = (st.pending || 0) + 1;
+    pdfShowBar(st);
+    st.chain = st.chain
+      .then(function () { return renderPdfPage(st, idx).catch(function () {}); })
+      .then(function () {
+        st.pending = Math.max(0, (st.pending || 1) - 1);
+        pdfHideBarIfIdle(st);
+      });
+  }
+
+  function renderPdfPage(st, idx) {
+    return st.doc.getPage(idx + 1).then(function (page) {
+      if (pdfState !== st) return;
+      var w = st.wraps[idx];
+      if (!w) return;
+      var base = page.getViewport({ scale: 1 });
+      var cw = st.container.clientWidth || 320;
+      // 按容器宽度适配，上限 2 倍
+      var scale = Math.min(2, Math.max(0.1, cw / base.width));
+      var dpr = window.devicePixelRatio || 1;
+      var logicalW = Math.round(base.width * scale);
+      var logicalH = Math.round(base.height * scale);
+      var vp = page.getViewport({ scale: scale * dpr });
+      var canvas = w.canvas;
+      canvas.width = Math.max(1, Math.round(vp.width));
+      canvas.height = Math.max(1, Math.round(vp.height));
+      canvas.style.width = logicalW + 'px';
+      canvas.style.height = logicalH + 'px';
+      var task = page.render({ canvasContext: canvas.getContext('2d'), viewport: vp });
+      st.tasks[idx] = task;
+      return task.promise.then(function () {
+        delete st.tasks[idx];
+        if (pdfState !== st) return;
+        w.el.style.height = logicalH + 'px';
+        if (w.ph) { w.ph.remove(); w.ph = null; }
+        st.done[idx] = true;
+        st.offsetsDirty = true;
+      }, function (rerr) {
+        delete st.tasks[idx];
+        if (rerr && rerr.name === 'RenderingCancelledException') {
+          if (pdfState === st) st.rendered[idx] = false; // 被取消（resize/销毁），允许重渲
+          return;
+        }
+        if (pdfState === st) {
+          st.done[idx] = true; // 防止失败页无限重试
+          if (w.ph) w.ph.textContent = '第 ' + (idx + 1) + ' 页渲染失败';
+          toast('PDF 第 ' + (idx + 1) + ' 页渲染失败');
+        }
+        throw rerr;
+      });
+    });
+  }
+
+  function openDocPdf(url) {
+    loadPdfJs().then(function (lib) {
+      if (state.mode !== 'doc') return;
+      lib.GlobalWorkerOptions.workerSrc = '/vendor/pdf.worker.min.js';
+      var pb = $('player-body');
+      pb.textContent = '';
+      var container = el('div');
+      container.id = 'pdf-reader';
+      pb.appendChild(container);
+      var bar = el('div', null, '正在加载 PDF…');
+      bar.id = 'pdf-progress';
+      pb.appendChild(bar);
+
+      var loadingTask = lib.getDocument({ url: url });
+      loadingTask.onProgress = function (data) {
+        if (data && data.total) {
+          bar.textContent = '正在加载 PDF… ' + Math.round((data.loaded || 0) / data.total * 100) + '%';
+        }
+      };
+      return loadingTask.promise.then(function (pdf) {
+        if (state.mode !== 'doc') { try { pdf.destroy(); } catch (e) {} return; }
+        destroyPdf();
+        var st = pdfState = {
+          doc: pdf, numPages: pdf.numPages, wraps: [], rendered: {}, done: {}, tasks: {},
+          chain: Promise.resolve(), pending: 0, bar: bar, container: container,
+          baseRatio: 1, offsets: null, offsetsDirty: true, curPage: 1
+        };
+        $('tb-progress').textContent = '0%';
+        return pdf.getPage(1).then(function (p1) {
+          if (pdfState !== st) return;
+          st.baseRatio = p1.getViewport({ scale: 1 }).height / p1.getViewport({ scale: 1 }).width;
+          for (var i = 0; i < st.numPages; i++) st.wraps.push(buildPdfWrap(st, i));
+          pdfAttachObserver(st);
+          st.offsetsDirty = true;
+          // 恢复上次滚动位置（占位高度已就位，scrollHeight 可用）
+          restoreDocScrollPos(250);
+          window.addEventListener('scroll', onDocScroll, { passive: true });
+          onDocScroll();
+        });
+      }).catch(function (err) {
+        if (state.mode !== 'doc') return;
+        var msg = String((err && err.message) || err || '');
+        var tip = /password/i.test(msg) ? '该 PDF 已加密，暂不支持在线阅读'
+          : /InvalidPDF|structure/i.test(msg) ? '该 PDF 文件已损坏或格式异常，无法阅读'
+          : 'PDF 加载失败：' + msg;
+        var pb2 = $('player-body');
+        pb2.textContent = '';
+        pb2.appendChild(el('div', 'player-error', tip));
+        toast(tip);
+      });
+    }).catch(function (err) {
+      if (state.mode !== 'doc') return;
+      var pb3 = $('player-body');
+      pb3.textContent = '';
+      pb3.appendChild(el('div', 'player-error', 'PDF 组件加载失败，无法阅读该教材（' + ((err && err.message) || '') + '）'));
+      toast('PDF 组件加载失败');
+    });
+  }
+
+  // 窗口 resize：防抖后按新容器宽度重渲（取消进行中任务，复位占位，重新观察）
+  var onPdfResize = debounce(function () {
+    var st = pdfState;
+    if (!st || !st.doc) return;
+    var est = Math.round(st.container.clientWidth * st.baseRatio);
+    st.wraps.forEach(function (w, i) {
+      if (st.tasks[i]) { try { st.tasks[i].cancel(); } catch (e) {} delete st.tasks[i]; }
+      w.canvas.width = 1; w.canvas.height = 1;
+      w.canvas.style.width = '0px'; w.canvas.style.height = '0px';
+      w.el.style.height = est + 'px';
+      if (!w.ph) {
+        w.ph = el('div', 'pdf-page-loading', '第 ' + (i + 1) + ' 页渲染中…');
+        w.el.appendChild(w.ph);
+      }
+      delete st.done[i];
+      st.rendered[i] = false;
+    });
+    st.offsetsDirty = true;
+    pdfAttachObserver(st); // 重新 observe 会立即回调当前相交页，触发重渲
+  }, 300);
 
   /* ================= 课件播放器 ================= */
   function openPaper(paper) {
     inkOff();
+    destroyPdf();
     state.mode = 'paper';
     state.paperId = paper.id;
     state.paperTitle = paper.title || ('课件 #' + paper.id);
@@ -843,6 +1104,7 @@
       window.removeEventListener('scroll', onDocScroll);
       reportProgress('doc', state.docId, currentDocPos());
     }
+    destroyPdf();
     state.mode = null;
     inkOff();
     openList();
@@ -1062,7 +1324,7 @@
     }
   });
 
-  window.addEventListener('resize', sizeCanvases);
+  window.addEventListener('resize', function () { sizeCanvases(); onPdfResize(); });
   sizeCanvases();
 
   initEnter();
