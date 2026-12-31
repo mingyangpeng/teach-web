@@ -221,10 +221,10 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
 .my-board .q-tags{margin-top:8px;font-size:12px;color:var(--mut)}
 .board-head{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px}
 /* 顶部用户/学生栏 */
-.top-actions{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+.top-actions{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .student-pick{display:flex;align-items:center;gap:7px;font-size:12px;color:var(--mut)}
-.student-pick select{width:auto;min-width:130px;padding:5px 9px;font-size:12px;border:1px solid var(--line);border-radius:8px}
-.top-actions .btn-sm.btn-ok{background:rgba(5,150,105,.08);color:#059669}
+.student-pick select{width:auto;min-width:130px;padding:5px 9px;font-size:12px;border:1px solid var(--line);border-radius:8px;height:30px}
+.top-actions .btn-sm{height:30px;display:inline-flex;align-items:center}
 .top-actions .btn-sm.btn-light{background:#fff;border-color:var(--line);color:#475569}
 [hidden]{display:none!important}
 /* 教师与学生表单 */
@@ -394,6 +394,38 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
   body.print-answers .feedback{display:block!important;background:#fff!important;color:#111!important;border:1px solid #999}
   body.print-answers .self-grade{display:none!important}
 }
+/* ===== 布局精修：组卷篮工具栏分组 / mini-stat / 弹窗间距统一 ===== */
+.user-grid{align-items:start}
+/* 组卷篮：工具栏三组分隔 */
+.bk-toolbar{display:flex;align-items:center;gap:12px;flex-wrap:wrap;margin-top:14px;padding-top:12px;border-top:1px solid var(--line)}
+.bk-tgroup{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.bk-tsep{width:1px;align-self:stretch;background:var(--line);flex:none}
+.bk-saved-inline{display:inline-flex;align-items:center;gap:8px}
+.bk-saved-label{font-size:12px;font-weight:600;color:#374151;white-space:nowrap}
+.bk-saved-inline select{width:auto;max-width:220px;padding:5px 9px;font-size:12px;border:1px solid var(--line);border-radius:8px;height:30px}
+.btn-danger-ghost{background:transparent;border-color:transparent;color:var(--err);font-weight:600}
+.btn-danger-ghost:hover{background:rgba(220,38,38,.08);color:var(--err)}
+.btn-danger-ghost.btn-sm{padding:5px 8px}
+/* mini-stat 横排卡片（组卷篮汇总 / 教师统计共用） */
+.mini-stats{display:flex;gap:12px;flex-wrap:wrap;align-items:stretch}
+.mini-stat{flex:1;min-width:150px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;box-shadow:var(--shadow)}
+.mini-stat .ms-label{font-size:12px;font-weight:600;color:var(--mut)}
+.mini-stat .ms-val{font-size:15px;font-weight:700;color:var(--ink);margin-top:2px}
+.mini-stat .ms-val b{color:var(--pri);font-size:17px}
+/* 学生管理：保存/清空按钮行 */
+.student-form-actions{display:flex;justify-content:space-between;align-items:center;gap:8px}
+.student-form-actions .btn-primary{height:40px;min-width:120px}
+/* 掌握度看板：小标题层级与条形行节奏（覆盖 JS 内联样式，纯展示） */
+#masteryBox .stat{margin-bottom:12px}
+#masteryBox>div[style*="font-weight:700"]>div:first-child{font-size:13px !important;font-weight:600 !important;color:#374151 !important;margin:0 0 8px !important}
+#masteryBox>div[style*="font-weight:700"]{margin-top:16px !important}
+.mst-row{padding:8px 12px;margin-bottom:2px}
+.mst-row+.mst-row{margin-top:0}
+/* 弹窗：标题/内容/操作区间距统一，操作按钮右对齐 */
+.modal-header{padding:16px 22px}
+.modal-body{padding:20px 22px}
+.modal-footer{padding:14px 22px}
+#pubStepDone .row-actions{justify-content:flex-end !important;margin-top:16px !important;padding-top:14px;border-top:1px solid var(--line)}
 </style>
 </head>
 <body>
@@ -419,7 +451,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
       <label class="student-pick">当前学生
         <select id="activeStudent"><option value="">未选择学生</option></select>
       </label>
-      <button id="btnNewRecord" class="btn btn-sm btn-ok">＋新建打开记录</button>
+      <button id="btnNewRecord" class="btn btn-sm btn-light">＋新建打开记录</button>
       <button id="btnLogout" class="btn btn-sm btn-light" hidden>退出</button>
     </div>
   </div>
@@ -534,28 +566,40 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
       <div class="hint">在「题库管理」里筛选题目后点「＋ 加入组卷篮」，到这里排序、配分，导出学生版或教师版试卷；也可保存为方案方便下次复用。拖动卡片可调整顺序。</div>
       <div class="filters" style="margin-top:10px">
         <div class="fld" style="flex:1;min-width:220px"><label>试卷标题</label><input id="bkTitle" placeholder="如 五年级一般过去时专项练习"></div>
-        <div class="fld"><label>每题默认分值</label><input id="bkScore" type="number" value="5" min="0" step="0.5" style="width:90px"></div>
+        <div class="fld" style="width:100px;min-width:100px"><label>每题默认分值</label><input id="bkScore" type="number" value="5" min="0" step="0.5" style="width:100px"></div>
       </div>
-      <div class="row-actions" style="margin-top:8px">
-        <button id="bkAddFiltered" class="btn btn-light btn-sm">＋ 把当前筛选结果全部入篮</button>
-        <button id="bkAutoPick" class="btn btn-light btn-sm" title="按知识点、题型数量、难度、年级自动抽题组卷">🎲 智能选题</button>
-        <button id="bkSave" class="btn btn-primary btn-secondary btn-sm">💾 保存方案</button>
-        <button id="bkWord" class="btn btn-primary btn-secondary btn-sm">📄 学生版 Word</button>
-        <button id="bkWordAns" class="btn btn-primary btn-sm">📄 教师版含答案</button>
-        <button id="bkPublish" class="btn btn-ok btn-sm" title="把篮中题目发布为在线作业，学生凭口令码作答">📤 发布作业</button>
-        <button id="bkClear" class="btn btn-danger btn-sm">清空篮子</button>
-      </div>
-      <div class="filters" style="margin-top:8px">
-        <div class="fld"><label>已保存方案</label>
-          <select id="bkSaved"><option value="">— 选择已保存的试卷方案 —</option></select>
+      <div class="bk-toolbar">
+        <div class="bk-tgroup">
+          <button id="bkAddFiltered" class="btn btn-light btn-sm">＋ 把当前筛选结果全部入篮</button>
+          <button id="bkAutoPick" class="btn btn-light btn-sm" title="按知识点、题型数量、难度、年级自动抽题组卷">🎲 智能选题</button>
         </div>
-        <div class="fld" style="display:flex;align-items:flex-end;gap:8px">
-          <button id="bkLoad" class="btn btn-light btn-sm">载入</button>
-          <button id="bkDelSaved" class="btn btn-danger btn-sm">删除方案</button>
+        <span class="bk-tsep" aria-hidden="true"></span>
+        <div class="bk-tgroup">
+          <button id="bkSave" class="btn btn-secondary btn-sm">💾 保存方案</button>
+          <span class="bk-saved-inline">
+            <label class="bk-saved-label" for="bkSaved">已保存方案</label>
+            <select id="bkSaved"><option value="">— 选择已保存的试卷方案 —</option></select>
+            <button id="bkLoad" class="btn btn-light btn-sm">载入</button>
+            <button id="bkDelSaved" class="btn btn-danger-ghost btn-sm">删除方案</button>
+          </span>
+        </div>
+        <span class="bk-tsep" aria-hidden="true"></span>
+        <div class="bk-tgroup">
+          <button id="bkWord" class="btn btn-secondary btn-sm">📄 学生版 Word</button>
+          <button id="bkWordAns" class="btn btn-secondary btn-sm">📄 教师版答案</button>
+        </div>
+        <span class="bk-tsep" aria-hidden="true"></span>
+        <div class="bk-tgroup">
+          <button id="bkPublish" class="btn btn-primary btn-sm" title="把篮中题目发布为在线作业，学生凭口令码作答">📤 发布作业</button>
+        </div>
+        <span class="bk-tsep" aria-hidden="true"></span>
+        <div class="bk-tgroup">
+          <button id="bkClear" class="btn btn-danger btn-sm">清空篮子</button>
         </div>
       </div>
     </div>
-    <div class="stat" id="bkStat"></div>
+    <div class="stat" id="bkStat" style="display:none"></div>
+    <div class="mini-stats" id="bkMiniStats" style="margin-top:14px"></div>
     <div id="basketList" class="q-list"></div>
   </section>
 
@@ -860,6 +904,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
           <div class="fld full"><label>备注 / 当前状态</label><textarea id="uNote" rows="3" placeholder="例如：本学期使用人教版八年级上册"></textarea></div>
         </div>
         <div class="stat" id="uMeta" style="margin-top:12px"></div>
+        <div class="mini-stats" id="uMiniStats" style="margin-top:10px"></div>
         <div class="row-actions"><button id="btnSaveProfile" class="btn btn-primary">保存教师状态</button></div>
       </div>
       <div class="panel noprint">
@@ -869,7 +914,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
           <div class="fld"><label>年级 / 班级</label><input id="sGrade" placeholder="如 五年级"></div>
           <div class="fld"><label>班级</label><input id="sClass" placeholder="如 三班"></div>
           <div class="fld"><label>备注</label><input id="sNote" placeholder="可选"></div>
-          <div class="fld full"><button id="btnSaveStudent" class="btn btn-primary">保存学生</button> <button id="btnResetStudent" class="btn btn-light">清空表单</button></div>
+          <div class="fld full"><div class="student-form-actions"><button id="btnSaveStudent" class="btn btn-primary">保存学生</button><button id="btnResetStudent" class="btn btn-ghost">清空表单</button></div></div>
         </div>
         <div class="hint" style="margin-top:10px">选择顶部「当前学生」后，组卷练习与该学生的打开记录会自动关联。</div>
         <div class="student-list" id="studentList"></div>
@@ -4404,6 +4449,44 @@ function checkEntry(){
   return false;
 }
 if(checkEntry()) bootstrap();
+
+/* ============ 纯展示增强：组卷篮 mini-stat 汇总 + 教师统计卡（不改动现有函数与逻辑） ============ */
+(function(){
+  /* 组卷篮：题目数 / 总分 / 题型分布（top2），监听原汇总条更新后重渲 */
+  const bkStatEl=document.getElementById("bkStat"), bkMini=document.getElementById("bkMiniStats");
+  if(bkStatEl&&bkMini){
+    const renderMini=()=>{
+      const total=Math.round(basket.reduce((s,b)=>s+(b.score||0),0)*10)/10;
+      const cnt={}; basket.forEach(b=>{ const q=questions.find(x=>x.id===b.id); if(q&&q.qtype) cnt[q.qtype]=(cnt[q.qtype]||0)+1; });
+      const dist=Object.entries(cnt).sort((a,b)=>b[1]-a[1]).slice(0,2).map(([t,n])=>esc(t)+"×"+n).join(" · ");
+      bkMini.innerHTML=`
+        <div class="mini-stat"><div class="ms-label">篮中题目</div><div class="ms-val"><b>${basket.length}</b> 题</div></div>
+        <div class="mini-stat"><div class="ms-label">试卷总分</div><div class="ms-val"><b>${total}</b> 分</div></div>
+        <div class="mini-stat"><div class="ms-label">题型分布</div><div class="ms-val">${dist||"—"}</div></div>
+        ${bkEditId?'<div class="mini-stat" style="flex-basis:100%"><div class="ms-label">当前方案</div><div class="ms-val" style="font-size:13px;font-weight:600;color:var(--mut)">保存将更新当前载入的方案</div></div>':""}`;
+    };
+    new MutationObserver(renderMini).observe(bkStatEl,{childList:true});
+    renderMini();
+  }
+  /* 教师信息与状态：累计登录 / 题库题目 / 我的学生 三张 mini-stat 卡 */
+  const uMetaEl=document.getElementById("uMeta"), uMini=document.getElementById("uMiniStats");
+  if(uMetaEl&&uMini){
+    const obs=new MutationObserver(()=>renderUMeta());
+    const renderUMeta=()=>{
+      obs.disconnect();
+      const u=currentUser||{};
+      uMini.innerHTML=`
+        <div class="mini-stat"><div class="ms-label">累计登录</div><div class="ms-val"><b>${u.login_count||0}</b> 次</div></div>
+        <div class="mini-stat"><div class="ms-label">题库题目</div><div class="ms-val"><b>${u.question_count||0}</b> 题</div></div>
+        <div class="mini-stat"><div class="ms-label">我的学生</div><div class="ms-val"><b>${u.student_count||0}</b> 人</div></div>`;
+      const admin=u.is_admin?' · <b style="color:var(--pri)">管理员</b>':"";
+      uMetaEl.innerHTML=`最近登录 <b>${esc(u.last_login_at||"—")}</b> · 账号 <b>${esc(u.display_name||u.username||"—")}</b>${admin}`;
+      obs.observe(uMetaEl,{childList:true});
+    };
+    obs.observe(uMetaEl,{childList:true});
+    renderUMeta();
+  }
+})();
 </script>
 </body>
 </html>
