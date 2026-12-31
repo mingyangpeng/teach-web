@@ -407,6 +407,13 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
 .btn-danger-ghost{background:transparent;border-color:transparent;color:var(--err);font-weight:600}
 .btn-danger-ghost:hover{background:rgba(220,38,38,.08);color:var(--err)}
 .btn-danger-ghost.btn-sm{padding:5px 8px}
+/* 顶栏上课模式下拉菜单 */
+.teach-menu-wrap{position:relative}
+.teach-menu{position:absolute;top:calc(100% + 6px);right:0;z-index:60;min-width:230px;background:var(--card);border:1px solid var(--line);border-radius:12px;box-shadow:0 8px 24px rgba(16,24,40,.14);padding:6px;display:none;flex-direction:column}
+.teach-menu.open{display:flex}
+.teach-menu button{display:flex;justify-content:space-between;align-items:center;gap:10px;width:100%;text-align:left;border:0;background:none;padding:9px 12px;border-radius:8px;font-size:13px;color:var(--ink);cursor:pointer}
+.teach-menu button:hover{background:rgba(79,70,229,.08);color:var(--pri)}
+.teach-menu button span{font-size:12px;color:var(--mut)}
 /* mini-stat 横排卡片（组卷篮汇总 / 教师统计共用） */
 .mini-stats{display:flex;gap:12px;flex-wrap:wrap;align-items:stretch}
 .mini-stat{flex:1;min-width:150px;background:var(--card);border:1px solid var(--line);border-radius:10px;padding:10px 14px;box-shadow:var(--shadow)}
@@ -471,6 +478,14 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
       <label class="student-pick">当前学生
         <select id="activeStudent"><option value="">未选择学生</option></select>
       </label>
+      <div class="teach-menu-wrap">
+        <button id="btnTeachTop" class="btn btn-sm btn-primary">🖥 上课模式 ▾</button>
+        <div id="teachMenu" class="teach-menu" hidden>
+          <button data-teach="basket">🧺 用组卷篮上课<span id="tmBasketN"></span></button>
+          <button data-teach="bank">🔎 用当前筛选结果上课<span id="tmBankN"></span></button>
+          <button data-teach="empty">🖥 打开空讲台（文档/媒体）</button>
+        </div>
+      </div>
       <button id="btnNewRecord" class="btn btn-sm btn-light">＋新建打开记录</button>
       <button id="btnLogout" class="btn btn-sm btn-light" hidden>退出</button>
     </div>
@@ -1548,6 +1563,42 @@ function openTeach(ids){
   try{ localStorage.setItem("teach_ids", JSON.stringify(list)); }catch(e){}
   window.open("/teach", "_blank");
 }
+/* 顶栏上课模式下拉菜单 */
+(function(){
+  var wrap = document.querySelector(".teach-menu-wrap");
+  var btn = document.getElementById("btnTeachTop");
+  var menu = document.getElementById("teachMenu");
+  if (!btn || !menu) return;
+  function refreshCounts(){
+    var bn = document.getElementById("tmBasketN");
+    var fn = document.getElementById("tmBankN");
+    if (bn) bn.textContent = basket.length ? "(" + basket.length + " 题)" : "(空)";
+    try {
+      if (fn && typeof filteredQuestions === "function") {
+        var n = filteredQuestions().length;
+        fn.textContent = n ? "(" + n + " 题)" : "(题库页可用)";
+      }
+    } catch (e) {}
+  }
+  btn.addEventListener("click", function (e) {
+    e.stopPropagation();
+    refreshCounts();
+    menu.classList.toggle("open");
+  });
+  menu.addEventListener("click", function (e) {
+    var t = e.target.closest("button[data-teach]");
+    if (!t) return;
+    var act = t.dataset.teach;
+    menu.classList.remove("open");
+    if (act === "basket") openTeach(basket.map(function (b) { return b.id; }));
+    else if (act === "bank") openTeach(filteredQuestions().map(function (q) { return q.id; }));
+    else { try { localStorage.setItem("teach_ids", "[]"); } catch (err) {} window.open("/teach", "_blank"); }
+  });
+  document.addEventListener("click", function (e) {
+    if (!wrap.contains(e.target)) menu.classList.remove("open");
+  });
+})();
+
 
 /* ============ 数据库 API（会话使用 HttpOnly Cookie，页面不再存任何业务数据） ============ */
 async function api(path, opts={}){
