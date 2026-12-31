@@ -8,12 +8,14 @@
 """
 
 import base64
+import csv
 import hashlib
 import hmac
 import io
 import json
 import mimetypes
 import os
+import re
 import secrets
 import shutil
 import tempfile
@@ -26,6 +28,7 @@ from urllib.parse import parse_qs, quote, unquote, urlparse
 
 import db_layer
 import doc_tools
+import media_store
 
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 HTML_FILE = os.path.join(APP_DIR, "Nancy老师英语题库.html")
@@ -68,6 +71,7 @@ def db():
 
 def init_db():
     os.makedirs(UPLOAD_DIR, exist_ok=True)
+    os.makedirs(media_store.ASSET_ROOT, exist_ok=True)
     conn = db()
     db_layer.init_schema(conn)
     admin = conn.execute("SELECT id, is_admin FROM teachers WHERE username='nancy'").fetchone()
@@ -344,6 +348,169 @@ def refresh_tags_from_kp(conn, tid, qids):
                      (json.dumps(names, ensure_ascii=False), qid, tid))
 
 
+# ---------- 媒体资产（assets / question_assets） ----------
+
+# role → 允许的资产 kind（None 表示不限）
+ROLE_KIND = {
+    "stem_image": "image",
+    "stem_audio": "audio",
+    "passage_audio": "audio",
+    "analysis_video": "video",
+    "attachment": None,
+}
+
+# 旧 JSON 字段迁移时的文件搜索目录
+LEGACY_SEARCH_DIRS = [UPLOAD_DIR, APP_DIR, os.path.join(APP_DIR, "data"), media_store.ASSET_ROOT]
+
+
+def load_question_assets_map(conn, tid):
+    """批量取题目关联的资产，按 question_id 分组（sort_order,id 排序）。"""
+    rows = conn.execute(
+        """SELECT qa.question_id, qa.role, a.id, a.kind, a.original_name
+           FROM question_assets qa JOIN assets a ON a.id=qa.asset_id
+           WHERE qa.teacher_id=? ORDER BY qa.sort_order, qa.id""",
+        (tid,),
+    ).fetchall()
+    mapping = {}
+    for r in rows:
+        mapping.setdefault(r["question_id"], []).append({
+            "id": r["id"], "role": r["role"], "kind": r["kind"],
+            "original_name": r["original_name"],
+            "url": "/api/assets/file?id=%d" % r["id"],
+        })
+    return mapping
+
+
+def sync_question_assets(conn, tid, qid, items):
+    """题目资产关联同步：校验归属与 role/kind 合法性后删旧插新（调用方同一事务内）。
+
+    校验不通过抛 ValueError（由 do_POST 统一转 400，事务回滚）。
+    """
+    if not isinstance(items, list):
+        raise ValueError("assets 字段格式不正确")
+    cleaned, seen = [], set()
+    for idx, it in enumerate(items):
+        if not isinstance(it, dict):
+            raise ValueError("assets 第 %d 项格式不正确" % (idx + 1))
+        aid = int(it.get("asset_id") or 0)
+        role = str(it.get("role") or "").strip()
+        if not aid or role not in ROLE_KIND:
+            raise ValueError("assets 第 %d 项的 asset_id 或 role 不合法" % (idx + 1))
+        arow = conn.execute("SELECT id, kind FROM assets WHERE id=? AND teacher_id=?", (aid, tid)).fetchone()
+        if not arow:
+            raise ValueError("assets 第 %d 项引用的媒体不存在或不属于当前教师" % (idx + 1))
+        need = ROLE_KIND[role]
+        if need and arow["kind"] != need:
+            raise ValueError("assets 第 %d 项 role=%s 只允许 %s 类型资产（实际为 %s）"
+                             % (idx + 1, role, need, arow["kind"]))
+        if (aid, role) in seen:
+            continue
+        seen.add((aid, role))
+        cleaned.append((aid, role, int(it.get("sort_order") or idx)))
+    conn.execute("DELETE FROM question_assets WHERE question_id=? AND teacher_id=?", (qid, tid))
+    for aid, role, so in cleaned:
+        conn.execute(
+            "INSERT INTO question_assets(teacher_id,question_id,asset_id,role,sort_order,created_at) VALUES(?,?,?,?,?,?)",
+            (tid, qid, aid, role, so, now()),
+        )
+    return len(cleaned)
+
+
+def _legacy_file_candidates(value):
+    """解析旧 image/audio/files 字段里的文件路径，返回候选 basename（空/URL 直接排除）。"""
+    v = str(value or "").strip()
+    if not v or v.lower().startswith(("data:", "http://", "https://")):
+        return []
+    base = os.path.basename(v.split("?")[0].strip())
+    return [base] if base else []
+
+
+def _find_legacy_file(base):
+    for d in LEGACY_SEARCH_DIRS:
+        fp = os.path.join(d, base)
+        if os.path.isfile(fp):
+            return fp
+    return None
+
+
+def migrate_legacy_media(conn, tid):
+    """把 questions 旧 image/audio/files JSON 字段迁移为 assets + question_assets（幂等）。
+
+    映射：image → stem_image、audio → stem_audio、files 数组逐项 → attachment。
+    返回 {"migrated": 新建关联数, "skipped": 跳过数}（跳过 = 无值/文件缺失/类型不支持/已有关联）。
+    """
+    migrated = skipped = 0
+    rows = conn.execute(
+        "SELECT id, image, audio, files_json FROM questions WHERE teacher_id=?", (tid,)
+    ).fetchall()
+    for q in rows:
+        qid = q["id"]
+        legacy = [("stem_image", q["image"]), ("stem_audio", q["audio"])]
+        try:
+            files = json.loads(q["files_json"] or "[]")
+        except Exception:
+            files = []
+        if isinstance(files, list):
+            legacy.extend(("attachment", f) for f in files)
+        for role, value in legacy:
+            bases = _legacy_file_candidates(value)
+            fp = _find_legacy_file(bases[0]) if bases else None
+            if not fp:
+                skipped += 1
+                continue
+            try:
+                with open(fp, "rb") as f:
+                    raw = f.read()
+                asset = media_store.save_asset(conn, tid, bases[0], "", raw)
+            except Exception:
+                skipped += 1
+                continue
+            exists = conn.execute(
+                "SELECT 1 FROM question_assets WHERE question_id=? AND asset_id=? AND role=?",
+                (qid, asset["id"], role),
+            ).fetchone()
+            if exists:
+                skipped += 1
+                continue
+            conn.execute(
+                "INSERT INTO question_assets(teacher_id,question_id,asset_id,role,sort_order,created_at) VALUES(?,?,?,?,0,?)",
+                (tid, qid, asset["id"], role, now()),
+            )
+            migrated += 1
+    conn.commit()
+    return {"migrated": migrated, "skipped": skipped}
+
+
+def run_startup_media_migration():
+    """启动初始化后对所有教师自动跑一次旧媒体字段迁移（幂等，失败不阻塞启动）。"""
+    try:
+        conn = db()
+    except Exception as e:
+        print("旧媒体字段迁移跳过：数据库连接失败 %s" % e)
+        return
+    try:
+        for t in conn.execute("SELECT id FROM teachers").fetchall():
+            r = migrate_legacy_media(conn, t["id"])
+            if r["migrated"] or r["skipped"]:
+                print("教师 %s 旧媒体字段迁移：新建关联 %d，跳过 %d" % (t["id"], r["migrated"], r["skipped"]))
+    except Exception as e:
+        print("旧媒体字段迁移失败：%s" % e)
+    finally:
+        conn.close()
+
+
+def format_options(options):
+    """CSV 选项列：dict/list 统一序列化为「A. xxx | B. xxx」。"""
+    if isinstance(options, dict):
+        pairs = [(str(k), "" if v is None else str(v)) for k, v in options.items()]
+    elif isinstance(options, list):
+        pairs = [(chr(ord("A") + i) if i < 26 else "O%d" % (i + 1), "" if v is None else str(v))
+                 for i, v in enumerate(options)]
+    else:
+        return str(options or "")
+    return " | ".join("%s. %s" % (k, v) for k, v in pairs if v.strip())
+
+
 def material_to_dict(row):
     cols = row.keys()
     def g(k, default=""):
@@ -509,6 +676,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/questions":
                 rows = conn.execute("SELECT * FROM questions WHERE teacher_id=? ORDER BY created_at DESC", (tid,)).fetchall()
                 meta = load_question_meta(conn, tid)
+                amap = load_question_assets_map(conn, tid)
                 out = []
                 for r in rows:
                     d = question_to_dict(r)
@@ -516,8 +684,85 @@ class Handler(BaseHTTPRequestHandler):
                     d["grades"] = m.get("grades", [])
                     d["regions"] = m.get("regions", [])
                     d["textbook"] = m.get("textbook")
+                    d["assets"] = amap.get(r["id"], [])
                     out.append(d)
                 self.send_json(200, {"ok": True, "questions": out})
+            elif path == "/api/assets/file":
+                # 媒体文件流：校验归属 → Range 断点续传 → 访问时间刷新
+                aid = int(parse_qs(parsed.query).get("id", [0])[0] or 0)
+                arow = conn.execute("SELECT * FROM assets WHERE teacher_id=? AND id=?", (tid, aid)).fetchone()
+                if not arow:
+                    self.send_error_json(404, "媒体资产不存在")
+                    return
+                fp = media_store.local_abs_path(arow)
+                if not os.path.isfile(fp):
+                    self.send_error_json(404, "媒体文件不存在")
+                    return
+                conn.execute("UPDATE assets SET last_access_at=? WHERE id=?", (now(), aid))
+                conn.commit()
+                with open(fp, "rb") as f:
+                    body = f.read()
+                ctype = arow["mime_type"] or "application/octet-stream"
+                total = len(body)
+                m = re.match(r"^bytes=(\d*)-(\d*)$", str(self.headers.get("Range") or "").strip())
+                if m:
+                    start = int(m.group(1)) if m.group(1) else 0
+                    end = int(m.group(2)) if m.group(2) else total - 1
+                    if start < total and start <= end:
+                        end = min(end, total - 1)
+                        chunk = body[start:end + 1]
+                        self.send_response(206)
+                        self.send_header("Content-Type", ctype)
+                        self.send_header("Content-Range", "bytes %d-%d/%d" % (start, end, total))
+                        self.send_header("Accept-Ranges", "bytes")
+                        self.send_header("Content-Length", str(len(chunk)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.end_headers()
+                        self.wfile.write(chunk)
+                        return
+                # 无 Range 或区间不合法时返回 200 全量
+                self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                self.send_header("Content-Length", str(total))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
+            elif path == "/api/export/questions":
+                # 题库 CSV 导出（UTF-8 with BOM，Excel 直开不乱码）
+                rows = conn.execute("SELECT * FROM questions WHERE teacher_id=? ORDER BY id", (tid,)).fetchall()
+                meta = load_question_meta(conn, tid)
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow(["ID", "题型", "分类", "难度", "学段", "年级", "地区", "教材", "单元",
+                                 "知识点", "来源", "题干", "选项", "答案", "解析", "创建时间"])
+                for r in rows:
+                    m = meta.get(r["id"], {})
+                    grades = "、".join(g["name"] for g in m.get("grades", []) if g.get("name")) or r["grade"]
+                    regions = "、".join(str(x) for x in m.get("regions", []))
+                    tb = m.get("textbook") or {}
+                    unit = " ".join(x for x in (str(tb.get("unit_no") or ""), str(tb.get("unit_name") or ""),
+                                                str(tb.get("page_no") or "")) if x)
+                    try:
+                        tags = json.loads(r["tags_json"] or "[]")
+                    except Exception:
+                        tags = []
+                    writer.writerow([
+                        r["client_id"], r["qtype"], r["category"], r["difficulty"], r["stage"],
+                        grades, regions, str(tb.get("name") or ""), unit,
+                        "、".join(str(t) for t in tags if str(t).strip()),
+                        r["source"], r["stem"], format_options(question_to_dict(r)["options"]),
+                        r["answer"], r["analysis"], r["created_at"],
+                    ])
+                body = ("\ufeff" + buf.getvalue()).encode("utf-8")
+                fname = "questions_%s.csv" % time.strftime("%Y%m%d")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="%s"' % fname)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
             elif path == "/api/regions":
                 regs = [r["name"] for r in conn.execute(
                     "SELECT name FROM regions WHERE teacher_id=? ORDER BY sort_order, id", (tid,)
@@ -797,6 +1042,58 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 rows = conn.execute("SELECT * FROM students WHERE teacher_id=? ORDER BY created_at DESC", (tid,)).fetchall()
                 self.send_json(200, {"ok": True, "students": [dict(r) for r in rows]})
+                return
+
+            if path == "/api/assets/upload":
+                # 媒体资产上传：base64 JSON，白名单校验 + sha256 内容去重
+                name = os.path.basename(str(data.get("name") or ""))
+                if not name:
+                    self.send_error_json(400, "缺少文件名")
+                    return
+                payload = str(data.get("data") or "")
+                if "," in payload[:120]:
+                    payload = payload.split(",", 1)[1]
+                try:
+                    raw = base64.b64decode(payload, validate=False)
+                except Exception:
+                    self.send_error_json(400, "文件内容无法解析")
+                    return
+                if not raw:
+                    self.send_error_json(400, "文件内容为空")
+                    return
+                if len(raw) > MAX_BODY:
+                    self.send_error_json(400, "单个文件不能超过 80MB")
+                    return
+                try:
+                    asset = media_store.save_asset(conn, tid, name, str(data.get("mime") or ""), raw)
+                except ValueError as e:
+                    self.send_error_json(400, str(e))
+                    return
+                conn.commit()
+                self.send_json(200, {"ok": True, "asset": asset})
+                return
+
+            if path == "/api/assets/delete":
+                # 仅允许删除本人资产且未被任何题目引用
+                aid = int(data.get("id") or 0)
+                arow = conn.execute("SELECT * FROM assets WHERE teacher_id=? AND id=?", (tid, aid)).fetchone()
+                if not arow:
+                    self.send_error_json(404, "媒体资产不存在")
+                    return
+                refs = conn.execute("SELECT COUNT(*) FROM question_assets WHERE asset_id=?", (aid,)).fetchone()[0]
+                if refs:
+                    self.send_error_json(400, "该媒体已被 %d 道题目引用，请先在题目中移除后再删除" % refs)
+                    return
+                media_store.delete_local_file(arow)
+                conn.execute("DELETE FROM assets WHERE id=? AND teacher_id=?", (aid, tid))
+                conn.commit()
+                self.send_json(200, {"ok": True})
+                return
+
+            if path == "/api/assets/migrate":
+                # 手动触发旧 image/audio/files 字段迁移（幂等）
+                result = migrate_legacy_media(conn, tid)
+                self.send_json(200, {"ok": True, "migrated": result["migrated"], "skipped": result["skipped"]})
                 return
 
             if path == "/api/upload":
@@ -1258,6 +1555,9 @@ class Handler(BaseHTTPRequestHandler):
                         set_question_units(conn, tid, qid, tb, qrow["stage"], "", "", "")
                     else:
                         conn.execute("DELETE FROM question_units WHERE question_id=?", (qid,))
+                    # 题目媒体关联：仅当前端显式传入 assets 字段时删旧插新（校验失败抛 ValueError → 400 回滚）
+                    if "assets" in item:
+                        sync_question_assets(conn, tid, qid, item.get("assets"))
                 sync_kp_from_questions(conn, tid)
                 conn.commit()
                 self.send_json(200, {"ok": True, "saved": len(kept)})
@@ -1448,6 +1748,7 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     init_db()
+    run_startup_media_migration()
     server = ThreadingHTTPServer((HOST, PORT), Handler)
     print("Nancy 老师英语题库已启动：http://%s:%d" % (HOST, PORT))
     print("数据库：MySQL 容器 %s@%s:%d/%s" % (db_layer.MYSQL_USER, db_layer.MYSQL_HOST, db_layer.MYSQL_PORT, db_layer.MYSQL_DB))

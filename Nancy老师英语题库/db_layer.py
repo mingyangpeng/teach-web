@@ -365,6 +365,47 @@ MYSQL_SCHEMA = [
         CONSTRAINT fk_usage_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE,
         CONSTRAINT fk_usage_question FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+    """CREATE TABLE IF NOT EXISTS assets (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        teacher_id INT NOT NULL,
+        client_id VARCHAR(128) NOT NULL DEFAULT '',
+        kind ENUM('image','audio','video','document','other') NOT NULL,
+        storage_mode ENUM('local','remote','hybrid_full','hybrid_cache') NOT NULL DEFAULT 'local',
+        upload_status ENUM('uploading','ok','failed') NOT NULL DEFAULT 'ok',
+        local_path VARCHAR(512) NOT NULL DEFAULT '',
+        remote_path VARCHAR(512) NOT NULL DEFAULT '',
+        original_name VARCHAR(255) NOT NULL DEFAULT '',
+        mime_type VARCHAR(128) NOT NULL DEFAULT '',
+        size_bytes BIGINT NOT NULL DEFAULT 0,
+        duration_sec DECIMAL(10,2) NOT NULL DEFAULT 0,
+        width INT NOT NULL DEFAULT 0,
+        height INT NOT NULL DEFAULT 0,
+        sha256 CHAR(64) NOT NULL,
+        meta_json LONGTEXT,
+        local_cached_at VARCHAR(32) NOT NULL DEFAULT '',
+        last_access_at VARCHAR(32) NOT NULL DEFAULT '',
+        synced_at VARCHAR(32) NOT NULL DEFAULT '',
+        created_at VARCHAR(32) NOT NULL DEFAULT '',
+        updated_at VARCHAR(32) NOT NULL DEFAULT '',
+        UNIQUE KEY uq_asset_hash (teacher_id, sha256),
+        KEY idx_asset_kind (teacher_id, kind),
+        KEY idx_asset_sync (teacher_id, synced_at),
+        CONSTRAINT fk_asset_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+    """CREATE TABLE IF NOT EXISTS question_assets (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        teacher_id INT NOT NULL,
+        question_id INT NOT NULL,
+        asset_id INT NOT NULL,
+        role ENUM('stem_image','stem_audio','passage_audio','analysis_video','attachment') NOT NULL,
+        sort_order INT NOT NULL DEFAULT 0,
+        created_at VARCHAR(32) NOT NULL DEFAULT '',
+        UNIQUE KEY uq_qa (question_id, asset_id, role),
+        KEY idx_qa_question (question_id),
+        CONSTRAINT fk_qa_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE,
+        CONSTRAINT fk_qa_question FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
+        CONSTRAINT fk_qa_asset FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
 ]
 
 
