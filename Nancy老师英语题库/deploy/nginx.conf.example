@@ -1,0 +1,63 @@
+# Nancy 老师英语题库 · Nginx 反向代理示例配置
+#
+# 使用方法：
+#   1. 将所有 teach.example.com 替换为你的域名
+#   2. 先用下方「HTTP(80) 跳转 HTTPS」的 server 块 + certbot --nginx 签发证书；
+#      或手动签发后填入 ssl_certificate 路径，再启用 443 server 块
+#   3. 放到 /etc/nginx/sites-available/teach-web 并软链到 sites-enabled/
+#   4. sudo nginx -t && sudo systemctl reload nginx
+#
+# 说明：
+#   - 全站无 basic auth：/student 学生答题页与 /api/answer/* 学生免登录接口
+#     （口令即凭证）直接反代放行；教师端其余接口由应用自身按 Cookie
+#     （session_token）会话鉴权，Nginx 不做额外认证。
+#   - 本项目无 WebSocket 需求，无需 Upgrade/Connection 头。
+#   - client_max_body_size 100m 覆盖听力/图片等媒体上传。
+
+# ---------- HTTP：301 跳转 HTTPS ----------
+server {
+    listen 80;
+    listen [::]:80;
+    server_name teach.example.com;
+
+    # certbot 签发/续期时需要保留的校验路径
+    location /.well-known/acme-challenge/ {
+        root /var/www/html;
+    }
+
+    location / {
+        return 301 https://$host$request_uri;
+    }
+}
+
+# ---------- HTTPS：反向代理到应用 8765 ----------
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name teach.example.com;
+
+    # TLS 证书（Let's Encrypt certbot 默认路径）
+    ssl_certificate     /etc/letsencrypt/live/teach.example.com/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/teach.example.com/privkey.pem;
+    ssl_protocols       TLSv1.2 TLSv1.3;
+    ssl_session_cache   shared:SSL:10m;
+    ssl_session_timeout 1d;
+
+    # 媒体上传（听力音频、题目图片等）上限 100m
+    client_max_body_size 100m;
+
+    # 代理超时：大文件上传/导出下载场景放宽到 120s
+    proxy_connect_timeout 120s;
+    proxy_send_timeout    120s;
+    proxy_read_timeout    120s;
+
+    location / {
+        proxy_pass http://127.0.0.1:8765;
+        proxy_http_version 1.1;
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Host  $host;
+    }
+}

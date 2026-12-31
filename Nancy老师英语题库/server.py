@@ -15,6 +15,7 @@ import io
 import json
 import mimetypes
 import os
+import random
 import re
 import secrets
 import shutil
@@ -73,6 +74,50 @@ def normalize_answer(text):
 
 def is_objective(qtype):
     return str(qtype or "") in OBJECTIVE_QTYPES
+
+
+def edit_distance(a, b):
+    """Levenshtein 编辑距离（动态规划 + 滚动数组，不引第三方库）。"""
+    a, b = list(str(a or "")), list(str(b or ""))
+    n = len(b)
+    if not a:
+        return n
+    prev = list(range(n + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i] + [0] * n
+        for j, cb in enumerate(b, 1):
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb))
+        prev = cur
+    return prev[n]
+
+
+def classify_wrong_attr(qtype, my_answer, correct_answer):
+    """错题归因：客观题用粗心启发式（normalize 后编辑距离 ≤ 长度 40%，或仅大小写/空白/标点差异 → 粗心，否则不会）；主观题一律不会。"""
+    if not is_objective(qtype):
+        return "不会"
+    a, b = normalize_answer(my_answer), normalize_answer(correct_answer)
+    if not a or not b:
+        return "不会"
+    if a == b:
+        return "粗心"
+    if edit_distance(a, b) <= max(len(a), len(b)) * 0.4:
+        return "粗心"
+    return "不会"
+
+
+def split_answer_snapshot(snapshot):
+    """拆 answer_snapshot：返回 (学生原始作答, 老师批注)。"""
+    s = str(snapshot or "")
+    note = ""
+    if "【老师批注】" in s:
+        s, _, note = s.partition("【老师批注】")
+    my = s.replace("【主观题·待老师批改】", "")
+    return my.strip(), note.strip()
+
+
+def rate_of(correct, attempted):
+    """正确率：attempted=0 时返回 0。"""
+    return round(correct / attempted, 3) if attempted else 0
 
 
 def gen_assignment_code(conn):
@@ -1115,6 +1160,163 @@ class Handler(BaseHTTPRequestHandler):
                     "total_students": len(st_stats),
                     "overall_rate": round(total_correct / total_events, 3) if total_events else 0,
                 }})
+            elif path == "/api/assignments/grade":
+                # 主观题批改：按口令作业取该生全部作答明细（含批注），供老师判分页使用
+                q = parse_qs(parsed.query)
+                aid = int(q.get("id", [0])[0] or 0)
+                student = str(q.get("student", [""])[0]).strip()
+                arow = conn.execute(
+                    "SELECT * FROM assignments WHERE id=? AND teacher_id=?", (aid, tid)
+                ).fetchone()
+                if not arow:
+                    self.send_error_json(404, "作业不存在")
+                    return
+                qrows = load_assignment_question_rows(conn, tid, arow["question_ids_json"])
+                order = {r["id"]: i for i, r in enumerate(qrows)}
+                events = conn.execute(
+                    """SELECT e.*, q.client_id, q.qtype, q.stem, q.answer AS correct_answer, q.analysis
+                       FROM answer_events e JOIN questions q ON q.id=e.question_id
+                       WHERE e.assignment_id=? AND e.student_name=? AND e.teacher_id=?""",
+                    (aid, student, tid),
+                ).fetchall()
+                raw_items = []
+                for e in events:
+                    my, note = split_answer_snapshot(e["answer_snapshot"])
+                    item = {
+                        "client_id": e["client_id"], "qtype": e["qtype"], "stem": e["stem"],
+                        "my_answer": my, "correct_answer": e["correct_answer"] or "",
+                        "analysis": e["analysis"] or "",
+                        "time_spent_sec": int(e["time_spent_sec"] or 0),
+                        "is_correct": int(e["is_correct"] or 0),
+                        "subjective": not is_objective(e["qtype"]),
+                        "note": note,
+                    }
+                    raw_items.append((order.get(e["question_id"], 10 ** 9), e["id"], item))
+                raw_items.sort(key=lambda t: (t[0], t[1]))
+                self.send_json(200, {"ok": True,
+                                     "assignment": {"id": arow["id"], "title": arow["title"]},
+                                     "items": [t[2] for t in raw_items]})
+            elif path == "/api/report/student":
+                name = str(parse_qs(parsed.query).get("name", [""])[0]).strip()
+                if not name:
+                    self.send_error_json(400, "缺少学生姓名参数 name")
+                    return
+                events = conn.execute(
+                    """SELECT e.question_id, e.assignment_id, e.is_correct, e.answer_snapshot,
+                              q.client_id, q.qtype, q.stem, q.answer AS correct_answer, q.analysis
+                       FROM answer_events e JOIN questions q ON q.id=e.question_id
+                       WHERE e.teacher_id=? AND e.student_name=?""",
+                    (tid, name),
+                ).fetchall()
+                attempted = len(events)
+                correct = sum(int(e["is_correct"] or 0) for e in events)
+                assignments_count = len({e["assignment_id"] for e in events if e["assignment_id"]})
+                # question_id → 知识点名列表（一题多知识点各计一次，未标注归「未标注知识点」）
+                kp_map = {}
+                for r in conn.execute(
+                    """SELECT qk.question_id, k.name FROM question_kp qk
+                       JOIN knowledge_points k ON k.id=qk.kp_id WHERE qk.teacher_id=?""",
+                    (tid,),
+                ).fetchall():
+                    kp_map.setdefault(r["question_id"], []).append(r["name"])
+                kp_stats = {}
+                wrong_map = {}
+                for e in events:
+                    ok = int(e["is_correct"] or 0)
+                    for kp in dict.fromkeys(kp_map.get(e["question_id"]) or ["未标注知识点"]):
+                        s = kp_stats.setdefault(kp, {"attempted": 0, "correct": 0})
+                        s["attempted"] += 1
+                        s["correct"] += ok
+                    if not ok:
+                        w = wrong_map.setdefault(e["question_id"], {
+                            "client_id": e["client_id"], "stem": e["stem"], "qtype": e["qtype"],
+                            "correct_answer": e["correct_answer"] or "", "analysis": e["analysis"] or "",
+                            "wrong_count": 0, "last_snapshot": "",
+                        })
+                        w["wrong_count"] += 1
+                        w["last_snapshot"] = e["answer_snapshot"] or ""
+                wrong = []
+                for w in wrong_map.values():
+                    my, _note = split_answer_snapshot(w["last_snapshot"])
+                    wrong.append({
+                        "client_id": w["client_id"], "stem": w["stem"], "qtype": w["qtype"],
+                        "my_answer": my, "correct_answer": w["correct_answer"],
+                        "analysis": w["analysis"], "wrong_count": w["wrong_count"],
+                        "attr": classify_wrong_attr(w["qtype"], my, w["correct_answer"]),
+                    })
+                wrong.sort(key=lambda x: -x["wrong_count"])
+                kps = [{"name": n, "attempted": s["attempted"], "correct": s["correct"],
+                        "rate": rate_of(s["correct"], s["attempted"])} for n, s in kp_stats.items()]
+                kps.sort(key=lambda x: -x["attempted"])
+                assignments = [{
+                    "id": r["id"], "title": r["title"], "score": int(r["score"] or 0),
+                    "total": int(r["total"] or 0),
+                    "rate": rate_of(int(r["score"] or 0), int(r["total"] or 0)),
+                    "submitted_at": r["submitted_at"] or "",
+                } for r in conn.execute(
+                    """SELECT a.id, a.title, s.score, s.total, s.submitted_at
+                       FROM assignment_students s JOIN assignments a ON a.id=s.assignment_id
+                       WHERE s.teacher_id=? AND s.student_name=? ORDER BY a.id""",
+                    (tid, name),
+                ).fetchall()]
+                self.send_json(200, {"ok": True, "summary": {
+                    "attempted": attempted, "correct": correct,
+                    "rate": rate_of(correct, attempted), "assignments_count": assignments_count,
+                }, "kps": kps, "wrong": wrong, "assignments": assignments})
+            elif path == "/api/report/class":
+                events = conn.execute(
+                    """SELECT assignment_id, student_name, question_id, is_correct
+                       FROM answer_events WHERE teacher_id=?""",
+                    (tid,),
+                ).fetchall()
+                kp_map = {}
+                for r in conn.execute(
+                    """SELECT qk.question_id, k.name FROM question_kp qk
+                       JOIN knowledge_points k ON k.id=qk.kp_id WHERE qk.teacher_id=?""",
+                    (tid,),
+                ).fetchall():
+                    kp_map.setdefault(r["question_id"], []).append(r["name"])
+                kp_stats, st_stats, asg_stats = {}, {}, {}
+                for e in events:
+                    ok = int(e["is_correct"] or 0)
+                    for kp in dict.fromkeys(kp_map.get(e["question_id"]) or ["未标注知识点"]):
+                        s = kp_stats.setdefault(kp, {"attempted": 0, "correct": 0})
+                        s["attempted"] += 1
+                        s["correct"] += ok
+                    s = st_stats.setdefault(str(e["student_name"] or ""), {"attempted": 0, "correct": 0})
+                    s["attempted"] += 1
+                    s["correct"] += ok
+                    if e["assignment_id"]:
+                        a = asg_stats.setdefault(int(e["assignment_id"]), {"attempted": 0, "correct": 0})
+                        a["attempted"] += 1
+                        a["correct"] += ok
+                titles = {r["id"]: r["title"] for r in conn.execute(
+                    "SELECT id, title FROM assignments WHERE teacher_id=?", (tid,)
+                ).fetchall()}
+                sub_stats = {}
+                for r in conn.execute(
+                    """SELECT assignment_id, COUNT(*) AS submitted_cnt, AVG(score) AS avg_score
+                       FROM assignment_students WHERE teacher_id=? AND status='已提交'
+                       GROUP BY assignment_id""",
+                    (tid,),
+                ).fetchall():
+                    sub_stats[int(r["assignment_id"])] = (int(r["submitted_cnt"] or 0), float(r["avg_score"] or 0))
+                assignments = []
+                for aid_c in sorted(asg_stats):
+                    st = asg_stats[aid_c]
+                    sub, avg = sub_stats.get(aid_c, (0, 0.0))
+                    assignments.append({
+                        "id": aid_c, "title": titles.get(aid_c, ""),
+                        "avg": round(avg, 2), "submitted": sub,
+                        "rate": rate_of(st["correct"], st["attempted"]),
+                    })
+                kps = [{"name": n, "attempted": s["attempted"], "correct": s["correct"],
+                        "rate": rate_of(s["correct"], s["attempted"])} for n, s in kp_stats.items()]
+                kps.sort(key=lambda x: -x["attempted"])
+                students = [{"name": n, "attempted": s["attempted"], "correct": s["correct"],
+                             "rate": rate_of(s["correct"], s["attempted"])} for n, s in st_stats.items()]
+                students.sort(key=lambda x: (x["rate"], x["name"]))
+                self.send_json(200, {"ok": True, "assignments": assignments, "kps": kps, "students": students})
             else:
                 self.send_error_json(404, "接口不存在")
         except Exception as e:
@@ -2046,6 +2248,153 @@ class Handler(BaseHTTPRequestHandler):
                 ).fetchone()
                 conn.commit()
                 self.send_json(200, {"ok": True, "id": row["id"] if row else 0, "name": name})
+                return
+
+            if path == "/api/assignments/grade":
+                # 主观题批改：逐条更新 is_correct / 追加批注，并重算该生作业分数
+                aid = int(data.get("id") or 0)
+                student = str(data.get("student") or "").strip()[:128]
+                scores = data.get("scores") if isinstance(data.get("scores"), list) else []
+                if not aid or not student:
+                    self.send_error_json(400, "缺少作业 id 或学生姓名")
+                    return
+                arow = conn.execute(
+                    "SELECT * FROM assignments WHERE id=? AND teacher_id=?", (aid, tid)
+                ).fetchone()
+                if not arow:
+                    self.send_error_json(404, "作业不存在")
+                    return
+                for it in scores:
+                    if not isinstance(it, dict):
+                        continue
+                    cid = str(it.get("client_id") or "").strip()
+                    if not cid:
+                        continue
+                    qrow = conn.execute(
+                        "SELECT id FROM questions WHERE teacher_id=? AND client_id=?", (tid, cid)
+                    ).fetchone()
+                    if not qrow:
+                        continue
+                    raw_ok = it.get("is_correct")
+                    ok = 1 if (raw_ok == 1 or raw_ok is True or str(raw_ok).lower() in ("1", "true")) else 0
+                    conn.execute(
+                        "UPDATE answer_events SET is_correct=? WHERE assignment_id=? AND student_name=? AND question_id=?",
+                        (ok, aid, student, qrow["id"]),
+                    )
+                    note = str(it.get("note") or "").strip()
+                    if note:
+                        erow = conn.execute(
+                            "SELECT answer_snapshot FROM answer_events WHERE assignment_id=? AND student_name=? AND question_id=?",
+                            (aid, student, qrow["id"]),
+                        ).fetchone()
+                        if erow:
+                            snap = str(erow["answer_snapshot"] or "").rstrip()
+                            conn.execute(
+                                "UPDATE answer_events SET answer_snapshot=? WHERE assignment_id=? AND student_name=? AND question_id=?",
+                                (snap + "\n【老师批注】" + note, aid, student, qrow["id"]),
+                            )
+                total = len(load_assignment_question_rows(conn, tid, arow["question_ids_json"]))
+                agg = conn.execute(
+                    "SELECT COALESCE(SUM(is_correct),0) AS c FROM answer_events WHERE assignment_id=? AND student_name=?",
+                    (aid, student),
+                ).fetchone()
+                score = int(agg["c"] or 0)
+                conn.execute(
+                    "UPDATE assignment_students SET score=?, total=?, status='已提交' WHERE assignment_id=? AND student_name=?",
+                    (score, total, aid, student),
+                )
+                conn.commit()
+                self.send_json(200, {"ok": True, "score": score, "total": total})
+                return
+
+            if path == "/api/auto-pick":
+                # 加权智能选题：配额抽题，weighted 时按历史作答加权随机
+                quotas = []
+                for it in (data.get("quotas") if isinstance(data.get("quotas"), list) else []):
+                    if not isinstance(it, dict):
+                        continue
+                    try:
+                        cnt = max(0, int(it.get("count") or 0))
+                    except Exception:
+                        cnt = 0
+                    qt = str(it.get("qtype") or "").strip()
+                    if qt and cnt:
+                        quotas.append({"qtype": qt, "count": cnt})
+                if not quotas:
+                    self.send_error_json(400, "请提供抽题配额 quotas（qtype + count）")
+                    return
+                kps = [str(k or "").strip() for k in (data.get("kps") if isinstance(data.get("kps"), list) else [])
+                       if str(k or "").strip()]
+                kp_mode = str(data.get("kp_mode") or "or").lower()
+                if kp_mode not in ("and", "or"):
+                    kp_mode = "or"
+                diffs = [str(d or "").strip() for d in (data.get("diffs") if isinstance(data.get("diffs"), list) else [])
+                         if str(d or "").strip()]
+                stage = str(data.get("stage") or "").strip()
+                grade = str(data.get("grade") or "").strip()
+                weighted = bool(data.get("weighted"))
+                qrows = conn.execute(
+                    "SELECT id, client_id, qtype, stage, grade, difficulty FROM questions WHERE teacher_id=?",
+                    (tid,),
+                ).fetchall()
+
+                def match_sg(qv, fv):
+                    # 主年级语义匹配：过滤值为空全放行；题目未标注视为不限；其余双向包含
+                    qv, fv = str(qv or "").strip(), str(fv or "").strip()
+                    return (not fv) or (not qv) or (fv in qv) or (qv in fv)
+
+                cands = [r for r in qrows
+                         if match_sg(r["stage"], stage) and match_sg(r["grade"], grade)
+                         and (not diffs or r["difficulty"] in diffs)]
+                if kps:
+                    # 前端已展开含子级知识点，后端不再做子树展开
+                    kp_map = {}
+                    for r in conn.execute(
+                        """SELECT qk.question_id, k.name FROM question_kp qk
+                           JOIN knowledge_points k ON k.id=qk.kp_id WHERE qk.teacher_id=?""",
+                        (tid,),
+                    ).fetchall():
+                        kp_map.setdefault(r["question_id"], set()).add(r["name"])
+                    want = set(kps)
+                    if kp_mode == "and":
+                        cands = [r for r in cands if kp_map.get(r["id"], set()).issuperset(want)]
+                    else:
+                        cands = [r for r in cands if kp_map.get(r["id"], set()) & want]
+                weights = {}
+                if weighted:
+                    stats = {}
+                    for r in conn.execute(
+                        "SELECT question_id, is_correct FROM answer_events WHERE teacher_id=?", (tid,)
+                    ).fetchall():
+                        s = stats.setdefault(r["question_id"], [0, 0])
+                        s[0] += 1
+                        if not int(r["is_correct"] or 0):
+                            s[1] += 1
+                    for r in qrows:
+                        att, wr = stats.get(r["id"], (0, 0))
+                        if att == 0:
+                            weights[r["id"]] = 1.6
+                        elif wr == 0 and att >= 2:
+                            weights[r["id"]] = 0.4
+                        else:
+                            weights[r["id"]] = 1.0 + 3.0 * wr / att
+                picked, missing = [], []
+                for quota in quotas:
+                    pool = [r for r in cands if r["qtype"] == quota["qtype"]]
+                    take = []
+                    while pool and len(take) < quota["count"]:
+                        if weighted:
+                            ws = [weights.get(r["id"], 1.0) for r in pool]
+                            ch = random.choices(pool, weights=ws, k=1)[0]
+                        else:
+                            ch = random.choice(pool)
+                        take.append(ch["client_id"])
+                        pool.remove(ch)
+                    picked.extend(take)
+                    if len(take) < quota["count"]:
+                        missing.append({"qtype": quota["qtype"], "want": quota["count"], "got": len(take)})
+                self.send_json(200, {"ok": True, "picked": picked, "missing": missing,
+                                     "weighted_used": weighted})
                 return
 
             self.send_error_json(404, "接口不存在")

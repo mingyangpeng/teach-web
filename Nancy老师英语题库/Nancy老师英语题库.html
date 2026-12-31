@@ -325,14 +325,51 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
 .asg-link{font-size:13px;color:#374151;word-break:break-all;background:#f1f5f9;border:1px solid var(--line);border-radius:8px;padding:8px 14px;display:inline-block;margin-top:12px}
 .asg-bar{height:10px;background:#e5e7eb;border-radius:10px;overflow:hidden;margin-top:5px}
 .asg-bar i{display:block;height:100%;background:var(--pri);transition:width .2s}
+/* 模块化二级导航 */
+.modtabs{display:flex;gap:6px;margin:18px 0 0;flex-wrap:wrap}
+.modtab{border:1px solid var(--line);border-bottom:0;background:#f8fafc;border-radius:10px 10px 0 0;padding:9px 18px;font-size:14px;font-weight:700;color:var(--mut);cursor:pointer;font-family:inherit}
+.modtab:hover{color:var(--pri)}
+.modtab.active{color:var(--pri);background:#fff;border-color:var(--pri);border-bottom:1px solid #fff;margin-bottom:-1px}
+.subtabs{display:flex;gap:4px;flex-wrap:wrap;border-bottom:2px solid var(--line);margin-bottom:16px;padding-top:8px}
+.subtabs .tabgroup{display:flex;gap:4px;flex-wrap:wrap}
+.subtabs .tabgroup[hidden]{display:none}
+.subtabs .tab{padding:8px 13px;font-size:13px}
+/* 学情报告（班级 / 学生个人） */
+.rpt-row{display:flex;align-items:center;gap:10px;font-size:13px;padding:5px 8px;border-radius:8px}
+.rpt-row:hover{background:#f5f7ff}
+.rpt-row .rpt-name{width:190px;flex:none;font-weight:600;color:#374151;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.rpt-bar{flex:1;height:10px;background:#e5e7eb;border-radius:10px;overflow:hidden;min-width:80px}
+.rpt-bar i{display:block;height:100%;border-radius:10px}
+.rate-ok{background:#16a34a}.rate-mid{background:#f59e0b}.rate-low{background:#dc2626}
+.stu-link{color:var(--pri);cursor:pointer;text-decoration:underline dotted;text-underline-offset:3px;background:none;border:0;font:inherit;font-weight:600;padding:0}
+.stu-link:hover{color:var(--pri-d)}
+.attr-badge{display:inline-block;font-size:11px;font-weight:700;padding:2px 9px;border-radius:99px;background:#f1f5f9;color:#475569}
+.attr-badge.careless{background:#fef3c7;color:#92400e}
+.attr-badge.unknown{background:#fee2e2;color:#b91c1c}
+/* 批改弹窗逐题卡片 / 学生报告汇总卡 */
+.grade-card{border:1px solid var(--line);border-radius:10px;padding:10px 12px;margin-bottom:10px;background:#fff}
+.grade-card .g-stem{font-size:13px;font-weight:600;white-space:pre-wrap;word-break:break-word;margin-top:6px}
+.grade-card .g-line{font-size:13px;margin-top:6px}
+.grade-card .g-ans{color:#166534}.grade-card .g-wrong{color:#b91c1c}
+.g-judge{display:flex;gap:14px;align-items:center;margin-top:8px;padding-top:8px;border-top:1px dashed var(--line);font-size:13px;flex-wrap:wrap}
+.g-judge label{display:inline-flex;align-items:center;gap:4px;cursor:pointer;font-weight:600}
+.g-judge label input{width:auto;margin:0;accent-color:#6366f1}
+.g-judge .agr-note{flex:1;min-width:160px}
+.summary-cards{display:flex;gap:12px;flex-wrap:wrap;margin-bottom:14px}
+.sum-card{flex:1;min-width:130px;background:#f8faff;border:1px solid var(--line);border-radius:12px;padding:12px;text-align:center}
+.sum-card b{display:block;font-size:22px;color:var(--pri)}
+.sum-card span{font-size:12px;color:var(--mut)}
 @media print{
-  body{background:#fff}
-  .topbar,.tabs,.noprint,.modal,.toast{display:none!important}
+  @page{size:A4;margin:12mm}
+  body{background:#fff;font-size:12px}
+  .topbar,.tabs,.modtabs,.subtabs,.noprint,.modal,.toast,.row-actions,.filters,.toolbar-line,.export-box,.btn,.icon-btn{display:none!important}
   .wrap{max-width:none;padding:0}
   .view{display:none!important}.view.active{display:block!important}
   .panel{border:0;box-shadow:none;padding:0;margin:0}
   .paper-head{display:block;text-align:center;margin-bottom:18px}
-  .practice-q{break-inside:avoid;border:0;border-bottom:1px solid #ddd;border-radius:0;padding:10px 0;margin:0}
+  .practice-q,.q-card,.bk-item,.grade-card,.cat-group{break-inside:avoid;page-break-inside:avoid}
+  .practice-q{border:0;border-bottom:1px solid #ddd;border-radius:0;padding:10px 0;margin:0}
+  .q-card{break-inside:avoid;box-shadow:none}
   .feedback,.self-grade{display:none!important}
   .kp-board{grid-template-columns:repeat(2,1fr);gap:10px}
   .kp-board .q-card{break-inside:avoid}
@@ -371,22 +408,39 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
 </header>
 
 <div class="wrap">
-  <nav class="tabs">
-    <button class="tab active" data-view="bank">📚 题库管理</button>
-    <button class="tab" data-view="basket">🧺 组卷篮 <span id="basketCount" class="pill-count" style="margin-left:4px">0</span></button>
-    <button class="tab" data-view="my">📖 我的题目 <span id="myCount" class="pill-count" style="margin-left:4px">0</span></button>
-    <button class="tab" data-view="kp">🏷 知识点管理</button>
-    <button class="tab" data-view="category">🗂 分类浏览</button>
-    <button class="tab" data-view="materials">📎 资料与作业</button>
-    <button class="tab" data-view="ocr">🔍 图片转文字</button>
-    <button class="tab" data-view="ai">🤖 AI 处理</button>
-    <button class="tab" data-view="practice">📝 组卷练习</button>
-    <button class="tab" data-view="wrong">🔴 错题本 <span id="wrongCount" class="pill-count" style="margin-left:4px">0</span></button>
-    <button class="tab" data-view="keyboard">⭐ 重难点同屏 <span id="keyCount" class="pill-count" style="margin-left:4px">0</span></button>
-    <button class="tab" data-view="stats">📊 知识点统计</button>
-    <button class="tab" data-view="records">📂 打开记录</button>
-    <button class="tab" data-view="user">👤 教师与学生</button>
-    <button class="tab" data-view="accounts" id="tabAccounts" hidden>⚙ 账号管理</button>
+  <nav class="modtabs noprint" id="modNav">
+    <button class="modtab" data-mod="grp-prep">📥 备课输入</button>
+    <button class="modtab active" data-mod="grp-bank">📚 题库中心</button>
+    <button class="modtab" data-mod="grp-paper">📝 组卷中心</button>
+    <button class="modtab" data-mod="grp-class">📊 课堂学情</button>
+    <button class="modtab" data-mod="grp-sys">⚙ 系统</button>
+  </nav>
+  <nav class="subtabs noprint" id="subNav">
+    <div class="tabgroup" data-mod="grp-prep" hidden>
+      <button class="tab" data-view="materials">📎 资料与作业</button>
+      <button class="tab" data-view="ocr">🔍 图片转文字</button>
+      <button class="tab" data-view="ai">🤖 AI 处理</button>
+    </div>
+    <div class="tabgroup" data-mod="grp-bank">
+      <button class="tab active" data-view="bank">📚 题库管理</button>
+      <button class="tab" data-view="my">📖 我的题目 <span id="myCount" class="pill-count" style="margin-left:4px">0</span></button>
+      <button class="tab" data-view="category">🗂 分类浏览</button>
+      <button class="tab" data-view="kp">🏷 知识点管理</button>
+    </div>
+    <div class="tabgroup" data-mod="grp-paper" hidden>
+      <button class="tab" data-view="practice">📝 组卷练习</button>
+      <button class="tab" data-view="basket">🧺 组卷篮 <span id="basketCount" class="pill-count" style="margin-left:4px">0</span></button>
+    </div>
+    <div class="tabgroup" data-mod="grp-class" hidden>
+      <button class="tab" data-view="user">👤 教师与学生</button>
+      <button class="tab" data-view="records">📂 打开记录</button>
+      <button class="tab" data-view="stats">📊 知识点统计</button>
+      <button class="tab" data-view="wrong">🔴 错题本 <span id="wrongCount" class="pill-count" style="margin-left:4px">0</span></button>
+      <button class="tab" data-view="keyboard">⭐ 重难点同屏 <span id="keyCount" class="pill-count" style="margin-left:4px">0</span></button>
+    </div>
+    <div class="tabgroup" data-mod="grp-sys" hidden>
+      <button class="tab" data-view="accounts" id="tabAccounts" hidden>⚙ 账号管理</button>
+    </div>
   </nav>
 
   <section class="view active" id="view-bank">
@@ -447,6 +501,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
           <button id="btnWordAns" class="btn btn-light">📄 Word 含答案</button>
           <button id="btnTxt" class="btn btn-light">📃 纯文本</button>
           <button id="btnExport" class="btn btn-light">💾 JSON 备份</button>
+        <button id="btnPrintBank" class="btn btn-light noprint" title="打印当前筛选出的题目为 PDF 或纸张">🖨 打印/PDF</button>
         </div>
         <div class="hint">Excel 可直接用表格软件打开继续编辑；Word 练习卷可直接打印发给学生；JSON 备份用于恢复到本工具。</div>
       </div>
@@ -527,6 +582,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
         <div class="fld"><label>题型</label><select id="pType"><option value="">全部题型</option></select></div>
         <div class="fld"><label>数量</label><input id="pCount" type="number" min="1" max="100" value="10"></div>
         <button id="btnBuild" class="btn btn-primary">生成练习</button>
+        <button id="btnPrintPaper" class="btn btn-light noprint" title="打印当前视图为 PDF 或纸张">🖨 打印/PDF</button>
       </div>
     </div>
     <div class="paper-head" id="paperHead"><h2>Nancy 老师英语题库 · 练习卷</h2><p id="paperMeta"></p></div>
@@ -804,7 +860,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
     <div class="panel noprint" style="margin-top:16px">
       <div class="panel-title">📋 作业管理</div>
       <div class="hint">在「组卷篮」选好题目后点「📤 发布作业」，作业会出现在这里；可查看作答明细、开放/关闭作业或删除。</div>
-      <div class="row-actions" style="margin-top:8px"><button id="asgRefresh" class="btn btn-light btn-sm">🔄 刷新列表</button></div>
+      <div class="row-actions" style="margin-top:8px"><button id="btnClassReport" class="btn btn-primary btn-sm">📈 班级学情</button><button id="asgRefresh" class="btn btn-light btn-sm">🔄 刷新列表</button></div>
       <div id="asgListWrap" style="margin-top:12px;overflow:auto"></div>
     </div>
   </section>
@@ -893,6 +949,13 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
           <div id="apQuotaRows" style="display:flex;flex-direction:column;gap:6px"></div>
           <button type="button" id="apAddQuota" class="btn btn-light btn-sm" style="margin-top:6px">＋ 添加题型</button>
         </div>
+        <div class="fld full" style="background:#f8faff;border:1px solid var(--line);border-radius:10px;padding:10px 12px">
+          <label style="display:flex;align-items:center;gap:8px">
+            <input type="checkbox" id="apWeighted" style="width:auto;margin:0">
+            <span style="font-size:13px;font-weight:700;color:#374151">⚖ 按学情加权（错题优先）</span>
+          </label>
+          <div class="hint">开启后系统会调用数据库学情记录，优先抽取学生答错过的题、其余名额随机补齐；关闭则为纯随机抽题。</div>
+        </div>
       </div>
       <div id="apTplNameRow" style="display:none;gap:8px;align-items:center;margin-top:12px">
         <input id="apTplName" placeholder="模板名称" style="flex:1">
@@ -957,6 +1020,39 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
       <div id="asgdPerQ" style="display:flex;flex-direction:column;gap:12px"></div>
     </div>
     <div class="modal-footer"><button type="button" class="btn btn-light" data-close-asgd>关闭</button></div>
+  </div>
+</div>
+
+<!-- 作业主观题批改 -->
+<div id="asgGradeModal" class="modal" hidden>
+  <div class="modal-backdrop" data-close-agr></div>
+  <div class="modal-dialog wide" style="max-height:92vh">
+    <div class="modal-header"><h2 id="agrTitle">📝 批改作业</h2><button class="icon-btn" data-close-agr>×</button></div>
+    <div class="modal-body" id="agrBody"><div class="hint">加载中…</div></div>
+    <div class="modal-footer">
+      <button type="button" class="btn btn-light" data-close-agr>取消</button>
+      <button type="button" id="agrSubmit" class="btn btn-primary">提交批改</button>
+    </div>
+  </div>
+</div>
+
+<!-- 班级学情报告 -->
+<div id="classReportModal" class="modal" hidden>
+  <div class="modal-backdrop" data-close-crpt></div>
+  <div class="modal-dialog wide" style="max-height:92vh">
+    <div class="modal-header"><h2>📈 班级学情</h2><button class="icon-btn" data-close-crpt>×</button></div>
+    <div class="modal-body" id="crptBody"><div class="hint">加载中…</div></div>
+    <div class="modal-footer"><button type="button" class="btn btn-light" data-close-crpt>关闭</button></div>
+  </div>
+</div>
+
+<!-- 学生个人学情报告 -->
+<div id="studentReportModal" class="modal" hidden>
+  <div class="modal-backdrop" data-close-srpt></div>
+  <div class="modal-dialog wide" style="max-height:92vh">
+    <div class="modal-header"><h2 id="srptTitle">🎓 学生报告</h2><button class="icon-btn" data-close-srpt>×</button></div>
+    <div class="modal-body" id="srptBody"><div class="hint">加载中…</div></div>
+    <div class="modal-footer"><button type="button" class="btn btn-light" data-close-srpt>关闭</button></div>
   </div>
 </div>
 
@@ -3324,7 +3420,7 @@ async function renderMastery(){
         <tbody>${weak.map(s=>{
           const rate=s.rate??1, pct=Math.round(rate*100);
           const cls=rate>=0.8?"ok":rate>=0.6?"mid":"low";
-          return `<tr><td style="padding:6px 10px;border-bottom:1px solid var(--line);font-weight:600">${esc(s.name)}</td>
+          return `<tr><td style="padding:6px 10px;border-bottom:1px solid var(--line);font-weight:600">${stuLink(s.name)}</td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--line)">${s.attempts||0}</td>
             <td style="padding:6px 10px;border-bottom:1px solid var(--line)"><b class="mst-${cls}">${pct}%</b></td></tr>`;
         }).join("")}</tbody>
@@ -3733,7 +3829,34 @@ function apOpen(){
   $("#autoPickModal").hidden=false;
 }
 function apClose(){ $("#autoPickModal").hidden=true; }
-function apRun(){
+async function apRun(){
+  if($("#apWeighted")&&$("#apWeighted").checked){ await apRunWeighted(); return; }
+  apRunRandom();
+}
+/* 加权选题：走后端 /api/auto-pick，失败时回退前端随机 */
+async function apRunWeighted(){
+  const rules=apRulesFromModal();
+  rules.weighted=true;
+  try{
+    const d=await api("/api/auto-pick",{method:"POST",body:rules});
+    const byId={}; questions.forEach(q=>byId[String(q.id)]=q);
+    const used=new Set(basketIds), seen=new Set();
+    apPicked=(d.picked||[]).map(pid=>byId[String(pid)]).filter(Boolean)
+      .filter(q=>{ if(used.has(q.id)||seen.has(String(q.id))) return false; seen.add(String(q.id)); used.add(q.id); return true; })
+      .map(q=>({id:q.id,score:parseFloat($("#bkScore").value||5)||5}));
+    const lines=(d.missing||[]).map(m=>`<div style="padding:6px 10px;border-radius:8px;background:#fef2f2;margin-top:6px">
+      <b>${esc(m.qtype)}</b>：候选不足 — 需要 <b>${m.want}</b> 题，仅抽到 <b>${m.got}</b> 题（建议先补题或调小数量）</div>`).join("");
+    const wTag=d.weighted_used?"（已启用加权 · 错题优先）":"（后端未启用加权，按普通抽题）";
+    $("#apResult").innerHTML=`<div class="hint">⚖ 学情加权选题${wTag} · 抽中 <b>${apPicked.length}</b> 题</div>
+      ${lines}
+      ${apPicked.length?`<div style="margin-top:8px">共抽中 <b>${apPicked.length}</b> 题，点下方按钮入篮（已淘汰与篮中重复的题）</div>`:'<div class="hint" style="margin-top:8px">没有抽中任何题，请放宽条件</div>'}`;
+    $("#apToBasket").disabled=!apPicked.length;
+  }catch(e){
+    toast("加权选题接口失败，已回退随机选题："+e.message);
+    apRunRandom();
+  }
+}
+function apRunRandom(){
   const kpMode=$("#apKpMode").value, stage=$("#apStage").value, gname=$("#apGrade").value;
   const kpNames=apKpSel.size?apExpandKp([...apKpSel]):[];
   const pool=questions.filter(q=>{
@@ -4031,13 +4154,15 @@ async function asgDetail(id){
     const submitted=a.submitted_count!=null?a.submitted_count:students.filter(s=>s.status==="已提交").length;
     $("#asgdTitle").textContent="作业详情 · "+(a.title||"");
     $("#asgdStat").innerHTML=`<span>口令码 <b>${esc(a.code||"—")}</b></span><span>已提交 <b>${submitted}</b> / ${students.length}</span><span>题目数 <b>${a.question_count??perQ.length}</b></span>`;
-    $("#asgdStudents").innerHTML=`<thead><tr><th>姓名</th><th>状态</th><th>得分</th><th>提交时间</th></tr></thead><tbody>`+
+    $("#asgdStudents").innerHTML=`<thead><tr><th>姓名</th><th>状态</th><th>得分</th><th>提交时间</th><th>操作</th></tr></thead><tbody>`+
       (students.length?students.map(s=>`<tr>
-        <td style="font-weight:600">${esc(s.student_name)}</td>
+        <td>${s.status==="已提交"?stuLink(s.student_name):`<span style="font-weight:600">${esc(s.student_name)}</span>`}</td>
         <td>${s.status==="已提交"?'<span class="chip asg-open">已提交</span>':'<span class="chip">未提交</span>'}</td>
         <td>${s.score==null?"—":s.score+(s.total!=null?" / "+s.total:"")}</td>
         <td>${esc(s.submitted_at?String(s.submitted_at).slice(0,16).replace("T"," "):"—")}</td>
-      </tr>`).join(""):`<tr><td colspan="4" class="hint" style="text-align:center">还没有学生作答</td></tr>`)+`</tbody>`;
+        <td>${s.status==="已提交"?`<button class="btn btn-ok btn-sm" data-asg-grade="${a.id}" data-asg-student="${esc(s.student_name)}">批改</button>`:""}</td>
+      </tr>`).join(""):`<tr><td colspan="5" class="hint" style="text-align:center">还没有学生作答</td></tr>`)+`</tbody>`;
+    $("#asgdStudents").querySelectorAll("[data-asg-grade]").forEach(b=>b.onclick=()=>openAsgGrade(+b.dataset.asgGrade,b.dataset.asgStudent));
     $("#asgdPerQ").innerHTML=perQ.length?perQ.map(p=>{
       let rate=Number(p.correct_rate)||0; if(rate<=1) rate*=100; rate=Math.round(rate);
       const answ=p.answered??0, corr=p.correct??0;
@@ -4053,6 +4178,142 @@ async function asgDetail(id){
   }catch(e){ $("#asgdStat").textContent="加载失败："+e.message; }
 }
 $$('[data-close-asgd]').forEach(el=>el.onclick=()=>{ $("#asgDetailModal").hidden=true; });
+
+/* ============ M3 主观题批改 + 学情报告（班级 / 学生个人） ============ */
+let agrCtx=null;
+function rateBar(pct){
+  pct=Math.max(0,Math.min(100,Math.round(Number(pct)||0)));
+  const cls=pct>=80?"rate-ok":pct>=60?"rate-mid":"rate-low";
+  return `<div class="rpt-bar"><i class="${cls}" style="width:${pct}%"></i></div>`;
+}
+function ratePct(rate){
+  let r=Number(rate)||0; if(r<=1) r*=100; return Math.max(0,Math.min(100,Math.round(r)));
+}
+function stuLink(name){
+  return `<button type="button" class="stu-link" data-stu-report="${esc(name)}" title="查看个人学情报告">${esc(name)}</button>`;
+}
+async function openAsgGrade(id, student){
+  agrCtx={id,student};
+  $("#agrTitle").textContent="📝 批改 · "+student;
+  $("#asgGradeModal").hidden=false;
+  $("#agrBody").innerHTML='<div class="hint">加载中…</div>';
+  $("#agrSubmit").disabled=true;
+  try{
+    const d=await api("/api/assignments/grade?id="+id+"&student="+encodeURIComponent(student));
+    const items=d.items||[];
+    if(!items.length){ $("#agrBody").innerHTML='<div class="hint">该生暂无作答明细</div>'; return; }
+    $("#agrTitle").textContent="📝 批改 · "+student+" · 《"+((d.assignment&&d.assignment.title)||"")+"》";
+    $("#agrBody").innerHTML=items.map((it,i)=>{
+      const subj=!!it.subjective, ok=it.is_correct;
+      return `<div class="grade-card" data-cid="${esc(it.client_id)}">
+        <div class="g-line"><span class="chip type">${esc(it.qtype||"")}</span>${subj?'<span class="chip" style="background:#fef3c7;color:#92400e">主观题 · 可改判</span>':'<span class="chip">客观题 · 自动判分</span>'}
+          <span style="color:var(--mut)">用时 ${it.time_spent_sec!=null?it.time_spent_sec+" 秒":"—"} · ${ok===true?'<b style="color:#16a34a">当前判：对</b>':ok===false?'<b style="color:#dc2626">当前判：错</b>':'未判分'}</span></div>
+        <div class="g-stem">${i+1}. ${nl(it.stem)}</div>
+        <div class="g-line"><b>学生答案：</b><span class="g-wrong">${esc(it.my_answer||"—")}</span></div>
+        <div class="g-line"><b>参考答案：</b><span class="g-ans">${esc(it.correct_answer||"—")}</span></div>
+        ${it.analysis?`<div class="g-line"><b>解析：</b>${nl(it.analysis)}</div>`:""}
+        ${subj?`<div class="g-judge"><b>判分：</b>
+          <label><input type="radio" name="agr-r${i}" value="1" ${ok===true?"checked":""}> ✓ 对</label>
+          <label><input type="radio" name="agr-r${i}" value="0" ${ok===false?"checked":""}> ✗ 错</label>
+          <input class="agr-note" placeholder="批注（可选）"></div>`:""}
+      </div>`;
+    }).join("");
+    $("#agrSubmit").disabled=false;
+  }catch(e){ $("#agrBody").innerHTML='<div class="hint">加载失败：'+esc(e.message)+'（请确认后端已上线 GET /api/assignments/grade）</div>'; }
+}
+$("#agrSubmit").onclick=async()=>{
+  if(!agrCtx) return;
+  const scores=[];
+  $("#agrBody").querySelectorAll(".grade-card[data-cid]").forEach(card=>{
+    const radio=card.querySelector('input[type=radio]:checked');
+    if(!radio) return;
+    const note=card.querySelector(".agr-note");
+    scores.push({client_id:card.dataset.cid, is_correct:radio.value==="1", note:(note&&note.value.trim())||undefined});
+  });
+  if(!scores.length){ toast("请先为至少一道主观题选择 ✓对 / ✗错"); return; }
+  $("#agrSubmit").disabled=true;
+  try{
+    const d=await api("/api/assignments/grade",{method:"POST",body:{id:agrCtx.id,student:agrCtx.student,scores}});
+    toast("批改已保存："+d.score+" / "+d.total);
+    $("#asgGradeModal").hidden=true;
+    asgDetail(agrCtx.id);
+  }catch(e){ toast(e.message); }
+  $("#agrSubmit").disabled=false;
+};
+$$('[data-close-agr]').forEach(el=>el.onclick=()=>{ $("#asgGradeModal").hidden=true; });
+
+async function openClassReport(){
+  $("#classReportModal").hidden=false;
+  $("#crptBody").innerHTML='<div class="hint">加载中…</div>';
+  try{
+    const d=await api("/api/report/class");
+    const asg=d.assignments||[], kps=d.kps||[], stus=d.students||[];
+    let h="";
+    h+=`<div class="panel-title" style="font-size:14px">📑 作业对比</div>`;
+    h+=asg.length?`<div style="overflow:auto"><table class="asg-table"><thead><tr><th>作业标题</th><th>平均分</th><th>已交人数</th><th style="min-width:180px">正确率</th></tr></thead><tbody>`+
+      asg.map(a=>`<tr><td style="font-weight:600">${esc(a.title)}</td><td>${a.avg==null?"—":a.avg}</td><td>${a.submitted??0}</td>
+        <td><div style="display:flex;align-items:center;gap:8px">${rateBar(ratePct(a.rate))}<b>${ratePct(a.rate)}%</b></div></td></tr>`).join("")+
+      `</tbody></table></div>`:'<div class="hint">还没有作业数据</div>';
+    h+=`<div class="panel-title" style="font-size:14px;margin-top:18px">🏷 知识点正确率</div>`;
+    h+=kps.length?kps.map(k=>`<div class="rpt-row"><span class="rpt-name" title="${esc(k.name)}">${esc(k.name)}</span>${rateBar(ratePct(k.rate))}
+      <span style="width:150px;text-align:right;color:var(--mut)">${k.correct??0}/${k.attempted??0} · <b>${ratePct(k.rate)}%</b></span></div>`).join("")
+      :'<div class="hint">暂无知识点数据</div>';
+    h+=`<div class="panel-title" style="font-size:14px;margin-top:18px">🧑‍🎓 学生榜（点击姓名查看个人报告）</div>`;
+    h+=stus.length?`<div style="overflow:auto"><table class="asg-table"><thead><tr><th>姓名</th><th>答题数</th><th>答对</th><th>正确率</th></tr></thead><tbody>`+
+      stus.map(s=>`<tr><td>${stuLink(s.name)}</td><td>${s.attempted??0}</td><td>${s.correct??0}</td><td><b>${ratePct(s.rate)}%</b></td></tr>`).join("")+
+      `</tbody></table></div>`:'<div class="hint">暂无学生数据</div>';
+    $("#crptBody").innerHTML=h;
+  }catch(e){ $("#crptBody").innerHTML='<div class="hint">加载失败：'+esc(e.message)+'（请确认后端已上线 GET /api/report/class）</div>'; }
+}
+$("#btnClassReport").onclick=openClassReport;
+$$('[data-close-crpt]').forEach(el=>el.onclick=()=>{ $("#classReportModal").hidden=true; });
+
+async function openStudentReport(name){
+  $("#studentReportModal").hidden=false;
+  $("#srptTitle").textContent="🎓 学生报告 · "+name;
+  $("#srptBody").innerHTML='<div class="hint">加载中…</div>';
+  try{
+    const d=await api("/api/report/student?name="+encodeURIComponent(name));
+    const s=d.summary||{}, kps=d.kps||[], wrong=d.wrong||[], asgs=d.assignments||[];
+    let h=`<div class="summary-cards">
+      <div class="sum-card"><b>${s.attempted??0}</b><span>答题数</span></div>
+      <div class="sum-card"><b>${s.rate!=null?ratePct(s.rate)+"%":"—"}</b><span>正确率</span></div>
+      <div class="sum-card"><b>${s.assignments_count??0}</b><span>参加作业数</span></div></div>`;
+    h+=`<div class="panel-title" style="font-size:14px">🏷 薄弱知识点</div>`;
+    h+=kps.length?kps.map(k=>`<div class="rpt-row"><span class="rpt-name" title="${esc(k.name)}">${esc(k.name)}</span>${rateBar(ratePct(k.rate))}
+      <span style="width:140px;text-align:right;color:var(--mut)">${k.correct??0}/${k.attempted??0} · <b>${ratePct(k.rate)}%</b></span></div>`).join("")
+      :'<div class="hint">暂无知识点数据</div>';
+    h+=`<div class="panel-title" style="font-size:14px;margin-top:16px">🔴 错题列表</div>`;
+    h+=wrong.length?wrong.map(w=>{
+      const attr=String(w.attr||"");
+      const ab=attr.includes("不会")?'<span class="attr-badge unknown">不会</span>'
+        :attr.includes("粗心")?'<span class="attr-badge careless">粗心</span>'
+        :(attr?`<span class="attr-badge">${esc(attr)}</span>`:"");
+      return `<div class="grade-card">
+        <div class="g-stem">${nl(w.stem)}</div>
+        <div class="g-line"><span class="chip type">${esc(w.qtype||"")}</span> ${ab} <span style="color:var(--mut)">累计错 ${w.wrong_count||1} 次</span></div>
+        <div class="g-line"><b>我的答案：</b><span class="g-wrong">${esc(w.my_answer||"—")}</span></div>
+        <div class="g-line"><b>正确答案：</b><span class="g-ans">${esc(w.correct_answer||"—")}</span></div>
+        ${w.analysis?`<div class="g-line"><b>解析：</b>${nl(w.analysis)}</div>`:""}
+      </div>`;
+    }).join(""):'<div class="hint">暂无错题，继续保持！</div>';
+    h+=`<div class="panel-title" style="font-size:14px;margin-top:16px">📂 作业历史</div>`;
+    h+=asgs.length?`<div style="overflow:auto"><table class="asg-table"><thead><tr><th>作业</th><th>得分</th><th>正确率</th><th>提交时间</th></tr></thead><tbody>`+
+      asgs.map(a=>`<tr><td style="font-weight:600">${esc(a.title)}</td><td>${a.score==null?"—":a.score+(a.total!=null?" / "+a.total:"")}</td><td>${ratePct(a.rate)}%</td>
+        <td>${esc(String(a.submitted_at||"—").slice(0,16).replace("T"," "))}</td></tr>`).join("")+
+      `</tbody></table></div>`:'<div class="hint">暂无作业记录</div>';
+    $("#srptBody").innerHTML=h;
+  }catch(e){ $("#srptBody").innerHTML='<div class="hint">加载失败：'+esc(e.message)+'（请确认后端已上线 GET /api/report/student）</div>'; }
+}
+$$('[data-close-srpt]').forEach(el=>el.onclick=()=>{ $("#studentReportModal").hidden=true; });
+/* 学生姓名点击 → 个人报告（弹窗内容动态生成，用事件委托） */
+document.addEventListener("click",e=>{
+  const el=e.target.closest("[data-stu-report]");
+  if(el) openStudentReport(el.dataset.stuReport);
+});
+/* 打印 / PDF */
+$("#btnPrintPaper").onclick=()=>window.print();
+$("#btnPrintBank").onclick=()=>window.print();
 
 /* ============ 视图切换 ============ */
 $$(".tab").forEach(t=>t.onclick=()=>{
@@ -4072,6 +4333,29 @@ $$(".tab").forEach(t=>t.onclick=()=>{
   if(t.dataset.view==="wrong"){ renderWrong(); fetchRecords(); }
   if(t.dataset.view==="keyboard") renderKeyBoard();
   if(t.dataset.view==="my") renderMy();
+});
+
+/* ============ 模块化导航：一级模块 + 二级页签（不改动原 tab onclick/dataset.view 逻辑） ============ */
+function setModActive(mod){
+  $$(".modtab").forEach(b=>b.classList.toggle("active",b.dataset.mod===mod));
+}
+function showMod(mod, autoClick){
+  const grp=document.querySelector(`.tabgroup[data-mod="${mod}"]`);
+  if(!grp) return;
+  $$(".tabgroup").forEach(g=>g.hidden=(g!==grp));
+  setModActive(mod);
+  if(autoClick){
+    const first=grp.querySelector(".tab:not([hidden])");
+    if(first) first.click();
+  }
+}
+$$(".modtab").forEach(b=>b.onclick=()=>showMod(b.dataset.mod,true));
+/* 任何 .tab 被点击（含程序化 click）时，同步展开其所属模块 */
+document.addEventListener("click",e=>{
+  const t=e.target.closest(".tab[data-view]");
+  if(!t) return;
+  const grp=t.closest(".tabgroup");
+  if(grp){ $$(".tabgroup").forEach(g=>g.hidden=(g!==grp)); setModActive(grp.dataset.mod); }
 });
 $("#kbStage").onchange=()=>{ fillSelect($("#kbGrade"),STAGES[$("#kbStage").value]||[],"全部"); renderKeyBoard(); };
 $("#kbGrade").onchange=renderKeyBoard;

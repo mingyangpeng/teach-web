@@ -1,0 +1,34 @@
+# Nancy 老师英语题库 · systemd 服务单元示例
+#
+# 部署方式（deploy.sh 会自动完成，可手动执行）：
+#   sudo cp deploy/teach-web.service.example /etc/systemd/system/teach-web.service
+#   sudo systemctl daemon-reload
+#   sudo systemctl enable --now teach-web
+#
+# 注意：WorkingDirectory / EnvironmentFile 中的路径按实际项目根目录调整
+# （deploy.sh 安装时会自动替换为当前项目路径）。
+
+[Unit]
+Description=Nancy 老师英语题库 服务 (server.py)
+# 数据库在 Docker 中，先等 Docker 就绪再启动应用
+After=network-online.target docker.service
+Wants=network-online.target
+Requires=docker.service
+
+[Service]
+Type=simple
+# 以普通用户运行更安全；如需 root 请删除 User 行
+User=www-data
+Group=www-data
+WorkingDirectory=/opt/teach-web
+# 环境变量（HOST/PORT/AUTO_ADMIN/MYSQL_* 等）统一从项目根目录 .env 读取
+EnvironmentFile=/opt/teach-web/.env
+ExecStart=/usr/bin/python3 server.py
+Restart=always
+RestartSec=5
+# 日志进 journald：journalctl -u teach-web -f
+StandardOutput=journal
+StandardError=journal
+
+[Install]
+WantedBy=multi-user.target
