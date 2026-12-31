@@ -1138,6 +1138,12 @@ class Handler(BaseHTTPRequestHandler):
                 if not row:
                     self.send_error_json(404, "资料不存在")
                     return
+                if doc_tools.ext_of(row["name"]) == ".pdf":
+                    # PDF 原文件模式：与 /api/course/doc 的 PDF 分支一致，
+                    # 返回 /files/ 原文件 URL（前端用 PDF.js 原版式渲染），不走 pdftotext 文本流
+                    self.send_json(200, {"ok": True, "kind": "pdf", "name": row["name"],
+                                         "url": "/files/" + row["stored_name"]})
+                    return
                 fp = os.path.join(UPLOAD_DIR, row["stored_name"])
                 info = doc_tools.preview_file(fp, row["name"])
                 info["ok"] = True
@@ -1281,6 +1287,62 @@ class Handler(BaseHTTPRequestHandler):
                     })
                 self.send_json(200, {"ok": True, "assignment": assignment_to_dict(arow),
                                      "students": students, "per_question": per_question})
+            elif path == "/api/assignments/export":
+                # 作业成绩 CSV 导出（UTF-8 with BOM，Excel 直开不乱码）
+                # 学生明细 = assignment_students（同 detail 接口），未提交学生也输出；
+                # 末尾追加逐题正确率段（answer_events 聚合，同 detail 的 per_question 逻辑）
+                aid = int(parse_qs(parsed.query).get("id", [0])[0] or 0)
+                arow = conn.execute(
+                    "SELECT * FROM assignments WHERE id=? AND teacher_id=?", (aid, tid)
+                ).fetchone()
+                if not arow:
+                    self.send_error_json(404, "作业不存在")
+                    return
+                buf = io.StringIO()
+                writer = csv.writer(buf)
+                writer.writerow(["姓名", "状态", "得分", "总分", "正确率", "提交时间"])
+                for r in conn.execute(
+                    "SELECT * FROM assignment_students WHERE assignment_id=? ORDER BY id", (aid,)
+                ).fetchall():
+                    submitted = r["status"] == "已提交"
+                    score = int(r["score"] or 0) if submitted else 0
+                    total = int(r["total"] or 0) if submitted else 0
+                    rate = round(score / total, 3) if (submitted and total) else 0
+                    writer.writerow([
+                        r["student_name"],
+                        r["status"] if submitted else "进行中",
+                        score, total,
+                        "%.1f%%" % (rate * 100),
+                        r["submitted_at"] or "",
+                    ])
+                # 两行空行 + 逐题正确率段
+                writer.writerow([])
+                writer.writerow([])
+                writer.writerow(["逐题正确率"])
+                writer.writerow(["题号", "题型", "作答人数", "答对人数", "正确率"])
+                agg = {}
+                for r in conn.execute(
+                    """SELECT question_id, COUNT(*) AS answered,
+                              COALESCE(SUM(is_correct),0) AS correct
+                       FROM answer_events WHERE assignment_id=? GROUP BY question_id""",
+                    (aid,),
+                ).fetchall():
+                    agg[r["question_id"]] = (int(r["answered"] or 0), int(r["correct"] or 0))
+                for q in load_assignment_question_rows(conn, tid, arow["question_ids_json"]):
+                    answered, correct = agg.get(q["id"], (0, 0))
+                    writer.writerow([
+                        q["client_id"], q["qtype"], answered, correct,
+                        "%.1f%%" % (rate_of(correct, answered) * 100),
+                    ])
+                body = ("\ufeff" + buf.getvalue()).encode("utf-8")
+                fname = "scores_%d.csv" % aid
+                self.send_response(200)
+                self.send_header("Content-Type", "text/csv; charset=utf-8")
+                self.send_header("Content-Disposition", 'attachment; filename="%s"' % fname)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Cache-Control", "no-store")
+                self.end_headers()
+                self.wfile.write(body)
             elif path == "/api/paper-templates":
                 rows = conn.execute(
                     "SELECT * FROM paper_templates WHERE teacher_id=? ORDER BY id DESC", (tid,)

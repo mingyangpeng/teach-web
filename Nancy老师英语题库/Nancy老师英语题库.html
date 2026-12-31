@@ -1149,7 +1149,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
       <div class="panel-title" style="font-size:14px;margin:18px 0 8px">每题正确率</div>
       <div id="asgdPerQ" style="display:flex;flex-direction:column;gap:12px"></div>
     </div>
-    <div class="modal-footer"><button type="button" class="btn btn-light" data-close-asgd>关闭</button></div>
+    <div class="modal-footer"><button type="button" id="asgdExport" class="btn btn-secondary" hidden>⬇ 导出成绩 CSV</button><button type="button" class="btn btn-light" data-close-asgd>关闭</button></div>
   </div>
 </div>
 
@@ -2119,9 +2119,10 @@ async function openPreview(mid){
   try{
     const d=await api("/api/preview?id="+mid);
     previewId=mid;
+    const isPdf=d.kind==="pdf"||(d.kind==null&&fileKind(d.name,d.mime||"")==="pdf");
     $("#previewTitle").textContent=d.name||"文档预览";
     $("#pvDownload").href=d.url; $("#pvDownload").download=d.name;
-    $("#pvMeta").textContent=d.scanned?"检测为扫描版 PDF，可点「OCR 转文字」":"页面内直接显示，支持下载原文件";
+    $("#pvMeta").textContent=isPdf?"PDF 原版式预览，可翻页缩放，支持下载原文件":(d.scanned?"检测为扫描版 PDF，可点「OCR 转文字」":"页面内直接显示，支持下载原文件");
     $("#previewText").textContent=d.text||"";
     const m=materials.find(x=>x.id===mid)||{}, isHw=isHomework(m);
     const gi=$("#pvGradeInfo");
@@ -2131,11 +2132,13 @@ async function openPreview(mid){
         (m.score?`　得分：<b>${esc(m.score)}</b>`:"")+(m.feedback?`<br>评语：${esc(m.feedback)}`:"");
     }else gi.hidden=true;
     const body=$("#previewBody"), kind=fileKind(d.name,d.mime||"");
-    $("#btnPvOcr").hidden=!(d.ocrable || kind==="image" || kind==="pdf");
+    $("#btnPvOcr").hidden=isPdf?true:!(d.ocrable || kind==="image" || kind==="pdf");
     $("#btnPvAi").hidden=!(d.text&&d.text.trim());
     $("#btnPvToBulk").hidden=!(d.text&&d.text.trim());
     $("#btnPvGrade").hidden=!isHw;
-    if(d.html){
+    if(isPdf&&d.url){
+      body.innerHTML=`<iframe class="doc-iframe" src="${esc(d.url)}" title="PDF 预览" style="width:100%;height:70vh"></iframe>`;
+    }else if(d.html){
       body.innerHTML=`<div class="doc-html">${d.html}</div>`;
     }else if(kind==="pdf"){
       body.innerHTML=`<iframe class="doc-iframe" src="${esc(d.url)}" title="PDF 预览"></iframe>`+
@@ -4420,11 +4423,14 @@ $("#asgRefresh").onclick=fetchAssignments;
 
 async function asgDetail(id){
   $("#asgDetailModal").hidden=false;
+  $("#asgdExport").hidden=true;
   $("#asgdTitle").textContent="作业详情";
   $("#asgdStat").textContent="加载中…"; $("#asgdStudents").innerHTML=""; $("#asgdPerQ").innerHTML="";
   try{
     const d=await api("/api/assignments/detail?id="+id);
     const a=d.assignment||{}, students=d.students||[], perQ=d.per_question||[];
+    $("#asgdExport").hidden=!(a&&a.id);
+    $("#asgdExport").onclick=()=>exportAsgCsv(a.id);
     const submitted=a.submitted_count!=null?a.submitted_count:students.filter(s=>s.status==="已提交").length;
     $("#asgdTitle").textContent="作业详情 · "+(a.title||"");
     $("#asgdStat").innerHTML=`<span>口令码 <b>${esc(a.code||"—")}</b></span><span>已提交 <b>${submitted}</b> / ${students.length}</span><span>题目数 <b>${a.question_count??perQ.length}</b></span>`;
@@ -4450,6 +4456,12 @@ async function asgDetail(id){
       </div>`;
     }).join(""):'<div class="hint">暂无每题统计</div>';
   }catch(e){ $("#asgdStat").textContent="加载失败："+e.message; }
+}
+function exportAsgCsv(id){
+  const a=document.createElement("a");
+  a.href="/api/assignments/export?id="+id;
+  a.style.display="none";
+  document.body.appendChild(a); a.click(); a.remove();
 }
 $$('[data-close-asgd]').forEach(el=>el.onclick=()=>{ $("#asgDetailModal").hidden=true; });
 
