@@ -1064,6 +1064,15 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
         <div class="fld"><label>学段（可选）</label><select id="apStage"><option value="">全部学段</option></select></div>
         <div class="fld"><label>年级（可选）</label><select id="apGrade"><option value="">全部年级</option></select></div>
         <div class="fld full"><label>难度（可多选，默认不限）</label><div id="apDiffBoxes" class="check-inline"></div></div>
+        <div class="fld full" style="background:#f8faff;border:1px solid var(--line);border-radius:10px;padding:10px 12px">
+          <label style="font-weight:700;font-size:13px;color:#374151">🎯 难度配比（可选）</label>
+          <div style="display:flex;gap:14px;align-items:center;flex-wrap:wrap;margin-top:6px">
+            <label style="display:flex;align-items:center;gap:4px;font-size:13px">基础 <input type="number" id="apRatioBasic" min="0" placeholder="0" style="width:70px"></label>
+            <label style="display:flex;align-items:center;gap:4px;font-size:13px">进阶 <input type="number" id="apRatioMid" min="0" placeholder="0" style="width:70px"></label>
+            <label style="display:flex;align-items:center;gap:4px;font-size:13px">提高 <input type="number" id="apRatioHigh" min="0" placeholder="0" style="width:70px"></label>
+          </div>
+          <div class="hint" style="margin-top:4px">填写后按比例分配各题型总题数（如 5/3/2）；留空则按所选难度随机</div>
+        </div>
         <div class="fld full"><label>题型与数量（按此顺序入篮）</label>
           <div id="apQuotaRows" style="display:flex;flex-direction:column;gap:6px"></div>
           <button type="button" id="apAddQuota" class="btn-add-row">＋ 添加题型</button>
@@ -1086,7 +1095,9 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
     <div class="modal-footer">
       <button type="button" class="btn btn-light" data-close-ap>取消</button>
       <button type="button" id="apSaveTpl" class="btn btn-light">💾 存为模板</button>
-      <button type="button" id="apRun" class="btn btn-light">🎲 生成选题</button>
+      <button type="button" id="apRun" class="btn btn-secondary">🎲 生成选题</button>
+      <button type="button" id="apOneClick" class="btn btn-primary">🖨️ 一键出卷 (Word)</button>
+      <input id="apPaperTitle" placeholder="卷名：五年级·现在进行时·基础卷" style="width:230px" title="留空则自动生成卷名">
       <button type="button" id="apToBasket" class="btn btn-primary" disabled>全部加入组卷篮</button>
     </div>
   </div>
@@ -3999,6 +4010,7 @@ function apOpen(){
   $("#apStage").innerHTML='<option value="">全部学段</option>'+Object.keys(STAGES).map(s=>`<option>${s}</option>`).join("");
   if(!$("#apQuotaRows").children.length) $("#apQuotaRows").appendChild(apQuotaRow("选择题",5));
   apPicked=[]; $("#apResult").innerHTML=""; $("#apToBasket").disabled=true;
+  $("#apPaperTitle").placeholder="卷名："+apGenTitle();
   apFetchTemplates();
   $("#autoPickModal").hidden=false;
 }
@@ -4009,7 +4021,7 @@ async function apRun(){
 }
 /* 加权选题：走后端 /api/auto-pick，失败时回退前端随机 */
 async function apRunWeighted(){
-  const rules=apRulesFromModal();
+  const rules=apApplyRatio(apRulesFromModal());
   rules.weighted=true;
   try{
     const d=await api("/api/auto-pick",{method:"POST",body:rules});
@@ -4021,7 +4033,12 @@ async function apRunWeighted(){
     const lines=(d.missing||[]).map(m=>`<div style="padding:6px 10px;border-radius:8px;background:#fef2f2;margin-top:6px">
       <b>${esc(m.qtype)}</b>：候选不足 — 需要 <b>${m.want}</b> 题，仅抽到 <b>${m.got}</b> 题（建议先补题或调小数量）</div>`).join("");
     const wTag=d.weighted_used?"（已启用加权 · 错题优先）":"（后端未启用加权，按普通抽题）";
+    const alloc=d.allocation||[];
+    const allocHtml=alloc.length?`<div style="margin-top:8px;padding:6px 10px;border-radius:8px;background:#f8faff">
+      🎯 配比结果：${[...new Set(alloc.map(a=>a.qtype))].map(qt=>`<b>${esc(qt)}</b>：`+alloc.filter(a=>a.qtype===qt)
+        .map(a=>`${esc(a.difficulty||"")}<span style="${(a.picked||0)<(a.count||0)?"color:#dc2626;font-weight:700":""}">${a.picked||0}/${a.count||0}</span>`).join("/")).join("　")}</div>`:"";
     $("#apResult").innerHTML=`<div class="hint">⚖ 学情加权选题${wTag} · 抽中 <b>${apPicked.length}</b> 题</div>
+      ${allocHtml}
       ${lines}
       ${apPicked.length?`<div style="margin-top:8px">共抽中 <b>${apPicked.length}</b> 题，点下方按钮入篮（已淘汰与篮中重复的题）</div>`:'<div class="hint" style="margin-top:8px">没有抽中任何题，请放宽条件</div>'}`;
     $("#apToBasket").disabled=!apPicked.length;
@@ -4054,14 +4071,35 @@ function apRunRandom(){
   });
   const used=new Set(basketIds);
   const rows=[...$("#apQuotaRows").children];
+  const ratio=apRatioMap(), hasRatio=Object.keys(ratio).length>0;
   apPicked=[];
+  const scoreOf=()=>parseFloat($("#bkScore").value||5)||5;
+  const shuffleArr=a=>{ for(let i=a.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [a[i],a[j]]=[a[j],a[i]]; } return a; };
   const lines=rows.map(row=>{
     const type=row.querySelector(".apType").value, need=Math.max(1,parseInt(row.querySelector(".apNum").value||1,10));
+    if(hasRatio){
+      const targets=apAllocate(need,ratio);
+      const parts=[]; let gotTotal=0;
+      Object.entries(targets).forEach(([diff,cnt])=>{
+        if(cnt<=0){ parts.push(`<span style="color:#94a3b8">${esc(diff)}0</span>`); return; }
+        const cand=shuffleArr(pool.filter(q=>q.qtype===type&&(q.difficulty||"基础")===diff&&!used.has(q.id)));
+        const picked=cand.slice(0,cnt);
+        picked.forEach(q=>{ used.add(q.id); apPicked.push({id:q.id,score:scoreOf()}); });
+        gotTotal+=picked.length;
+        const short=picked.length<cnt;
+        parts.push(`${esc(diff)}<b>${picked.length}</b><span style="${short?"color:#dc2626;font-weight:700":"color:#16a34a"}">/${cnt}</span>`);
+      });
+      const short=gotTotal<need;
+      return `<div style="padding:6px 10px;border-radius:8px;background:${short?"#fef2f2":"#f0fdf4"};margin-top:6px">
+        <b>${esc(type)}</b>：抽中 <b>${gotTotal}</b>/${need} 题 · 配比 ${parts.join(" / ")}
+        ${short?`<span style="color:#dc2626">（按配比候选不足，差 ${need-gotTotal} 题，建议先补题或调整配比）</span>`:""}
+      </div>`;
+    }
     const cand=pool.filter(q=>q.qtype===type&&!used.has(q.id));
-    const shuffle=[...cand]; for(let i=shuffle.length-1;i>0;i--){ const j=Math.floor(Math.random()*(i+1)); [shuffle[i],shuffle[j]]=[shuffle[j],shuffle[i]]; }
+    const shuffle=shuffleArr(cand);
     const picked=shuffle.slice(0,need);
     picked.forEach(q=>used.add(q.id));
-    apPicked.push(...picked.map(q=>({id:q.id,score:parseFloat($("#bkScore").value||5)||5})));
+    apPicked.push(...picked.map(q=>({id:q.id,score:scoreOf()})));
     const short=picked.length<need;
     return `<div style="padding:6px 10px;border-radius:8px;background:${short?"#fef2f2":"#f0fdf4"};margin-top:6px">
       <b>${esc(type)}</b>：抽中 <b>${picked.length}</b>/${need} 题 · 候选 ${cand.length} 题
@@ -4069,7 +4107,7 @@ function apRunRandom(){
     </div>`;
   });
   const kpText=apKpSel.size?`知识点 ${apKpSel.size} 个（${kpMode==="and"?"且":"或"}${$("#apKpChild").value?"，含子级":""}）`:"知识点不限";
-  const diffText=apDiffSel.size?[...apDiffSel].join("/"):"难度不限";
+  const diffText=hasRatio?`配比 ${Object.entries(ratio).map(([k,v])=>`${k}${v}`).join("/")}`:(apDiffSel.size?[...apDiffSel].join("/"):"难度不限");
   const gradeText=(stage||gname)?`${stage||"全学段"}${gname?"·"+gname:""}`:"年级不限";
   $("#apResult").innerHTML=`<div class="hint">筛选：${kpText} · ${diffText} · ${gradeText} · 候选池 ${pool.length} 题</div>
     ${lines.join("")}
@@ -4082,6 +4120,68 @@ $("#apToBasket").onclick=()=>{
   added.forEach(x=>{ basketIds.add(x.id); basket.push({id:x.id,score:x.score}); });
   renderBasket(); renderBank(); apClose();
   toast("智能选题：已加入 "+added.length+" 题");
+};
+/* ---- 难度配比：读取输入 / 请求参数 / 前端按最大余数法分摊 / 自动卷名 ---- */
+function apRatioMap(){
+  const m={};
+  const b=parseInt($("#apRatioBasic").value||"0",10)||0;
+  const mid=parseInt($("#apRatioMid").value||"0",10)||0;
+  const h=parseInt($("#apRatioHigh").value||"0",10)||0;
+  if(b>0) m["基础"]=b;
+  if(mid>0) m["进阶"]=mid;
+  if(h>0) m["提高"]=h;
+  return m;
+}
+function apApplyRatio(rules){
+  const ratio=apRatioMap();
+  if(Object.keys(ratio).length) rules.diff_ratio=ratio;
+  return rules;
+}
+function apAllocate(total,ratio){
+  const keys=Object.keys(ratio);
+  if(!keys.length) return {};
+  const sum=keys.reduce((s,k)=>s+ratio[k],0)||1;
+  const out={}; let rest=total;
+  const fr=keys.map(k=>{
+    const exact=total*ratio[k]/sum;
+    out[k]=Math.floor(exact); rest-=out[k];
+    return {k,frac:exact-Math.floor(exact)};
+  }).sort((a,b)=>b.frac-a.frac);
+  for(let i=0;rest>0;i++){ out[fr[i%fr.length].k]++; rest--; }
+  return out;
+}
+function apGenTitle(){
+  const g=$("#apGrade").value||$("#apStage").value||"";
+  const kps=[...apKpSel];
+  const kp=kps.length?kps[0]:"综合练习";
+  const ratio=apRatioMap(), keys=Object.keys(ratio);
+  let diff="综合";
+  if(keys.length) diff=keys.sort((a,b)=>ratio[b]-ratio[a])[0];
+  else if(apDiffSel.size===1) diff=[...apDiffSel][0];
+  return (g?g+"·":"")+kp+"·"+diff+"卷";
+}
+/* ---- 一键出卷：选题 → 候选不足拦截 → 入篮 → 卷名 → 导出学生版 Word ---- */
+$("#apOneClick").onclick=async()=>{
+  const resBox=$("#apResult");
+  try{ await apRun(); }catch(e){ toast("选题失败："+e.message); return; }
+  const wantTotal=[...$("#apQuotaRows").children].reduce((s,row)=>s+Math.max(1,parseInt(row.querySelector(".apNum").value||1,10)),0);
+  const got=apPicked.length;
+  if(!got){
+    resBox.insertAdjacentHTML("beforeend",'<div style="margin-top:8px;color:#dc2626;font-weight:700">🖨 一键出卷失败：没有抽中任何题，请放宽条件或补充题库</div>');
+    return;
+  }
+  if(got<wantTotal){
+    resBox.insertAdjacentHTML("beforeend",`<div style="margin-top:8px;color:#dc2626;font-weight:700">🖨 一键出卷中止：候选不足 — 共需 ${wantTotal} 题、仅抽到 ${got} 题，缺 ${wantTotal-got} 题（不入篮、不出卷；建议先补题或调小数量/配比）</div>`);
+    return;
+  }
+  const added=apPicked.filter(x=>!basketIds.has(x.id));
+  added.forEach(x=>{ basketIds.add(x.id); basket.push({id:x.id,score:x.score}); });
+  renderBasket(); renderBank();
+  const t=($("#apPaperTitle").value||"").trim()||apGenTitle();
+  $("#bkTitle").value=t;
+  apClose();
+  $("#bkWord").click();
+  toast("已生成 "+got+" 题并下载 Word 卷（"+t+"）");
 };
 $("#apAddQuota").onclick=()=>$("#apQuotaRows").appendChild(apQuotaRow("选择题",5));
 

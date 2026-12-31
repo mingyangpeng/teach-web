@@ -2593,6 +2593,8 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/auto-pick":
                 # 加权智能选题：配额抽题，weighted 时按历史作答加权随机
+                # 难度配比：diff_ratio（可选 dict，如 {"基础":5,"进阶":3,"提高":2}）按 largest remainder
+                # 把每个题型配额分到各难度档，每个 (题型,难度) 分片独立筛选候选并抽题；传 diff_ratio 时优先于 diffs
                 quotas = []
                 for it in (data.get("quotas") if isinstance(data.get("quotas"), list) else []):
                     if not isinstance(it, dict):
@@ -2614,6 +2616,32 @@ class Handler(BaseHTTPRequestHandler):
                     kp_mode = "or"
                 diffs = [str(d or "").strip() for d in (data.get("diffs") if isinstance(data.get("diffs"), list) else [])
                          if str(d or "").strip()]
+                # 难度配比解析：仅保留非空键、正整数值；缺省或非法时行为与旧版一致
+                ratio_map = {}
+                diff_ratio_raw = data.get("diff_ratio")
+                if isinstance(diff_ratio_raw, dict):
+                    for rk, rv in diff_ratio_raw.items():
+                        rk = str(rk or "").strip()
+                        try:
+                            rnum = int(rv)
+                        except (TypeError, ValueError):
+                            continue
+                        if rk and rnum > 0:
+                            ratio_map[rk] = rnum
+
+                def split_by_ratio(total, ratios):
+                    """largest remainder：ratio 归一化后按份额分配，余数给大份额优先（并列时比率大者优先）。"""
+                    rsum = sum(ratios)
+                    raws = [total * r / rsum for r in ratios]
+                    bases = [int(x) for x in raws]
+                    left = total - sum(bases)
+                    order = sorted(range(len(ratios)),
+                                   key=lambda i: (raws[i] - bases[i], ratios[i]), reverse=True)
+                    for i in order[:left]:
+                        bases[i] += 1
+                    return bases
+                if ratio_map:
+                    diffs = []  # diff_ratio 优先于 diffs：同时传时按难度配比分片，忽略整体难度过滤
                 stage = str(data.get("stage") or "").strip()
                 grade = str(data.get("grade") or "").strip()
                 weighted = bool(data.get("weighted"))
@@ -2662,11 +2690,12 @@ class Handler(BaseHTTPRequestHandler):
                             weights[r["id"]] = 0.4
                         else:
                             weights[r["id"]] = 1.0 + 3.0 * wr / att
-                picked, missing = [], []
-                for quota in quotas:
-                    pool = [r for r in cands if r["qtype"] == quota["qtype"]]
+                picked, missing, allocation = [], [], []
+
+                def pick_from(pool, want):
+                    """从 pool 里抽 want 道（不重复）：weighted=true 按现有权重公式加权随机，否则纯随机。"""
                     take = []
-                    while pool and len(take) < quota["count"]:
+                    while pool and len(take) < want:
                         if weighted:
                             ws = [weights.get(r["id"], 1.0) for r in pool]
                             ch = random.choices(pool, weights=ws, k=1)[0]
@@ -2674,11 +2703,37 @@ class Handler(BaseHTTPRequestHandler):
                             ch = random.choice(pool)
                         take.append(ch["client_id"])
                         pool.remove(ch)
-                    picked.extend(take)
-                    if len(take) < quota["count"]:
-                        missing.append({"qtype": quota["qtype"], "want": quota["count"], "got": len(take)})
+                    return take
+
+                if ratio_map:
+                    # 难度配比模式：diff_ratio 优先于 diffs（不再按 diffs 整体过滤），
+                    # 每个 (题型,难度) 分片独立筛选候选并抽题，差额按分片记入 missing
+                    ratio_keys = list(ratio_map.keys())
+                    for quota in quotas:
+                        counts = split_by_ratio(quota["count"], [ratio_map[k] for k in ratio_keys])
+                        for dk, want in zip(ratio_keys, counts):
+                            if want <= 0:
+                                allocation.append({"qtype": quota["qtype"], "difficulty": dk,
+                                                   "count": 0, "picked": 0})
+                                continue
+                            pool = [r for r in cands
+                                    if r["qtype"] == quota["qtype"] and (r["difficulty"] or "") == dk]
+                            take = pick_from(pool, want)
+                            picked.extend(take)
+                            allocation.append({"qtype": quota["qtype"], "difficulty": dk,
+                                               "count": want, "picked": len(take)})
+                            if len(take) < want:
+                                missing.append({"qtype": quota["qtype"], "difficulty": dk,
+                                                "want": want, "got": len(take)})
+                else:
+                    for quota in quotas:
+                        pool = [r for r in cands if r["qtype"] == quota["qtype"]]
+                        take = pick_from(pool, quota["count"])
+                        picked.extend(take)
+                        if len(take) < quota["count"]:
+                            missing.append({"qtype": quota["qtype"], "want": quota["count"], "got": len(take)})
                 self.send_json(200, {"ok": True, "picked": picked, "missing": missing,
-                                     "weighted_used": weighted})
+                                     "weighted_used": weighted, "allocation": allocation})
                 return
 
             self.send_error_json(404, "接口不存在")
