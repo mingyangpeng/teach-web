@@ -794,6 +794,8 @@ class Handler(BaseHTTPRequestHandler):
             filename = os.path.join(APP_DIR, "student.html")
         elif rel in ("/course", "/course/"):
             filename = os.path.join(APP_DIR, "course.html")
+        elif rel in ("/teach", "/teach/"):
+            filename = os.path.join(APP_DIR, "teach.html")
         elif rel.startswith("/api/"):
             self.send_error_json(404, "接口不存在")
             return
@@ -809,6 +811,8 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_error_json(404, "学生答题页尚未创建（student.html 不存在）")
             elif rel in ("/course", "/course/"):
                 self.send_error_json(404, "学生自主学习页尚未创建（course.html 不存在）")
+            elif rel in ("/teach", "/teach/"):
+                self.send_error_json(404, "上课讲台页尚未创建（teach.html 不存在）")
             else:
                 self.send_error_json(404, "页面不存在")
             return
