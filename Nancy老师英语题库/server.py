@@ -55,6 +55,69 @@ def category_of(qtype, fallback=""):
     return CATEGORIES.get(qtype, fallback or "未分类")
 
 
+# ---------- AI 按知识点出题 ----------
+
+AI_DIFFICULTIES = ("基础", "进阶", "挑战")
+
+
+def extract_ai_json_array(text):
+    """解析 AI 返回文本：优先整体 json.loads；失败则正则提取首个 [...] JSON 片段再解析。
+
+    返回 dict 列表（剔除非 dict 项）；完全无法解析返回 []。
+    """
+    text = str(text or "").strip()
+    if not text:
+        return []
+    # 剥掉 Markdown 代码围栏后再尝试整体解析
+    fenced = re.match(r"^```[a-zA-Z]*\s*([\s\S]*?)\s*```$", text)
+    if fenced:
+        text = fenced.group(1).strip()
+    try:
+        obj = json.loads(text)
+        if isinstance(obj, list):
+            return [x for x in obj if isinstance(x, dict)]
+        if isinstance(obj, dict) and isinstance(obj.get("questions"), list):
+            return [x for x in obj["questions"] if isinstance(x, dict)]
+    except Exception:
+        pass
+    m = re.search(r"\[[\s\S]*\]", text)
+    if m:
+        try:
+            arr = json.loads(m.group(0))
+            if isinstance(arr, list):
+                return [x for x in arr if isinstance(x, dict)]
+        except Exception:
+            pass
+    return []
+
+
+def normalize_ai_question(item, qtype, grade, difficulty, kp_names):
+    """补全并校验 AI 草稿字段；字段缺失返回 None（该项剔除）。"""
+    stem = str(item.get("stem") or "").strip()
+    answer = str(item.get("answer") or "").strip()
+    analysis = str(item.get("analysis") or "").strip()
+    if not stem or not answer:
+        return None
+    opts = item.get("options") if isinstance(item.get("options"), list) else []
+    opts = [str(o or "") for o in opts]
+    if qtype == "选择题":
+        answer = answer.strip().upper().strip(".,。：:、 ")
+        if answer not in ("A", "B", "C", "D"):
+            m = re.match(r"^([A-Da-d])\b", answer)
+            if not m:
+                return None
+            answer = m.group(1).upper()
+        if len([o for o in opts if o.strip()]) < 2:
+            return None
+    diff = str(item.get("difficulty") or "").strip()
+    if diff not in AI_DIFFICULTIES:
+        diff = difficulty
+    return {
+        "stem": stem, "options": opts, "answer": answer, "analysis": analysis,
+        "qtype": qtype, "grade": grade, "kp_names": list(kp_names), "difficulty": diff,
+    }
+
+
 # ---------- 作业下发（M2） ----------
 
 # 口令字符集：去混淆（无 0/1/I/L/O）
@@ -2336,6 +2399,118 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {"ok": True, "result": result, "action": action})
                 return
 
+            if path == "/api/ai/generate-questions":
+                row = conn.execute("SELECT * FROM ai_settings WHERE id=1").fetchone()
+                cfg = {"base_url": row["base_url"], "api_key": row["api_key"], "model": row["model"]} if row else {}
+                if not (str(cfg.get("base_url") or "").strip()
+                        and str(cfg.get("api_key") or "").strip()
+                        and str(cfg.get("model") or "").strip()):
+                    self.send_error_json(400, "请先在「AI 处理」页配置模型与密钥")
+                    return
+                kp_names = data.get("kp_names") if isinstance(data.get("kp_names"), list) else []
+                kp_names = [str(k or "").strip()[:120] for k in kp_names if str(k or "").strip()]
+                if not kp_names:
+                    self.send_error_json(400, "请至少选择一个知识点")
+                    return
+                grade = str(data.get("grade") or "").strip()
+                qtype = str(data.get("qtype") or "选择题").strip()
+                difficulty = str(data.get("difficulty") or "基础").strip()
+                if difficulty not in AI_DIFFICULTIES:
+                    self.send_error_json(400, "难度仅支持：基础 / 进阶 / 挑战")
+                    return
+                try:
+                    count = int(data.get("count") or 5)
+                except (TypeError, ValueError):
+                    count = 5
+                count = max(1, min(20, count))
+                system_prompt = ("你是资深中小学英语命题老师，熟悉中小学各年级英语教材、课标考点与常见题型。"
+                                 "你只输出严格合法的 JSON，不输出任何解释、前后缀文字或 Markdown 代码块标记。")
+                user_prompt = (
+                    "请围绕以下知识点出题（每个知识点尽量都覆盖到）：\n%s\n\n出题要求：\n"
+                    "- 年级：%s\n- 题型：%s\n- 难度：%s\n- 数量：%d 道\n"
+                    "- 输出：严格的 JSON 数组，数组之外不要输出任何内容。数组每项格式：\n"
+                    '  {"stem": "题干", "options": ["A. …", "B. …", "C. …", "D. …"], "answer": "A", "analysis": "解析", "difficulty": "%s"}\n'
+                    "- 若题型为选择题，options 必须给出 4 个选项，answer 为选项字母（A/B/C/D）；"
+                    "若为填空类题型，options 为空数组 []，answer 为正确答案文本。\n"
+                    "- 题目须贴合知识点的考查意图、与给定难度匹配；analysis 说明该题考查的知识点与解题思路。\n"
+                ) % ("\n".join("- " + k for k in kp_names), grade or "不限", qtype, difficulty, count, difficulty)
+                try:
+                    result = doc_tools.ai_chat(cfg, system_prompt, user_prompt)
+                except Exception as e:
+                    self.send_error_json(400, "AI 生成失败：%s" % str(e)[:200])
+                    return
+                raw_items = extract_ai_json_array(result)
+                questions = []
+                for it in raw_items:
+                    q = normalize_ai_question(it, qtype, grade, difficulty, kp_names)
+                    if q:
+                        questions.append(q)
+                questions = questions[:count]
+                if not questions:
+                    self.send_error_json(400, "AI 返回格式异常，请重试")
+                    return
+                self.send_json(200, {"ok": True, "questions": questions, "raw_model": str(cfg.get("model") or "")})
+                return
+
+            if path == "/api/ai/save-questions":
+                items = data.get("questions")
+                if not isinstance(items, list) or not items:
+                    self.send_error_json(400, "题目列表格式不正确")
+                    return
+                stamp = now()
+                added, skipped = [], []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    stem = str(item.get("stem") or "").strip()
+                    try:
+                        if not stem:
+                            raise ValueError("题干为空")
+                        qtype = str(item.get("qtype") or "选择题").strip()
+                        difficulty = str(item.get("difficulty") or "基础").strip()
+                        if difficulty not in AI_DIFFICULTIES:
+                            difficulty = "基础"
+                        grade = str(item.get("grade") or "").strip()
+                        opts = item.get("options") if isinstance(item.get("options"), list) else []
+                        tags = item.get("kp_names") if isinstance(item.get("kp_names"), list) else []
+                        tags = [str(t or "").strip()[:120] for t in tags if str(t or "").strip()]
+                        client_id = "ai_" + secrets.token_hex(8)
+                        conn.execute(
+                            """INSERT INTO questions(teacher_id,client_id,stage,grade,difficulty,qtype,category,stem,stem_hash,
+                               options_json,answer,analysis,tags_json,level,image,audio,files_json,source,created_at,updated_at)
+                               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (tid, client_id, "", grade, difficulty, qtype, category_of(qtype), stem, stem_hash(stem),
+                             json.dumps(opts, ensure_ascii=False), str(item.get("answer") or ""),
+                             str(item.get("analysis") or ""), json.dumps(tags, ensure_ascii=False),
+                             "", "", "", "[]", "ai", stamp, stamp),
+                        )
+                        qrow = conn.execute(
+                            "SELECT id FROM questions WHERE teacher_id=? AND client_id=?", (tid, client_id)
+                        ).fetchone()
+                        if not qrow:
+                            raise ValueError("入库后未取到题目记录")
+                        qid = qrow["id"]
+                        sync_question_kps(conn, tid, qid, tags)
+                        st, gn = parse_grade_string(grade)
+                        code = grade_code_of(st, gn)
+                        if not code and gn:
+                            # 兜底：只传「五年级」这类年级名时按年级名匹配学段唯一码
+                            code = next((c for c, (s2, n2) in GRADE_CODES.items() if n2 == gn), "")
+                        if code:
+                            info = GRADE_CODES.get(code) or ("", "")
+                            conn.execute("UPDATE questions SET stage=? WHERE id=?", (info[0], qid))
+                        set_question_grades(conn, tid, qid, [code] if code else [])
+                        conn.commit()
+                        added.append({"id": qid, "client_id": client_id, "stem": stem[:120]})
+                    except Exception as e:
+                        try:
+                            conn.rollback()
+                        except Exception:
+                            pass
+                        skipped.append({"stem": stem[:120], "error": str(e)[:200]})
+                self.send_json(200, {"ok": True, "added": added, "count": len(added), "skipped": skipped})
+                return
+
             if path == "/api/questions/sync":
                 items = data.get("questions")
                 if not isinstance(items, list):
@@ -2655,7 +2830,7 @@ class Handler(BaseHTTPRequestHandler):
 
             if path == "/api/auto-pick":
                 # 加权智能选题：配额抽题，weighted 时按历史作答加权随机
-                # 难度配比：diff_ratio（可选 dict，如 {"基础":5,"进阶":3,"提高":2}）按 largest remainder
+                # 难度配比：diff_ratio（可选 dict，如 {"基础":5,"进阶":3,"挑战":2}）按 largest remainder
                 # 把每个题型配额分到各难度档，每个 (题型,难度) 分片独立筛选候选并抽题；传 diff_ratio 时优先于 diffs
                 quotas = []
                 for it in (data.get("quotas") if isinstance(data.get("quotas"), list) else []):
