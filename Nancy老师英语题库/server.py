@@ -1316,6 +1316,29 @@ class Handler(BaseHTTPRequestHandler):
                 values.append(now())
                 values.extend([rid, tid])
                 conn.execute("UPDATE open_records SET %s WHERE id=? AND teacher_id=?" % ",".join(updates), values)
+                # 判分（含 wrong_ids）时累计题目使用统计，供知识点掌握度分析
+                # 记录里存的是 client_id（前端 uid），需映射到数据库内部 id
+                if "wrong_ids" in data:
+                    try:
+                        qids = json.loads(row["question_ids_json"] or "[]")
+                    except Exception:
+                        qids = []
+                    wrong = set(str(x) for x in (data.get("wrong_ids") or []))
+                    ts = now()
+                    qrows = conn.execute("SELECT id, client_id FROM questions WHERE teacher_id=?", (tid,)).fetchall()
+                    cid2id = {r["client_id"]: r["id"] for r in qrows}
+                    for qid in qids:
+                        dbid = cid2id.get(str(qid))
+                        if dbid is None:
+                            continue
+                        is_wrong = 1 if str(qid) in wrong else 0
+                        conn.execute(
+                            "INSERT INTO question_usage (teacher_id, question_id, use_count, attempt_count, correct_count, last_used_at, updated_at) "
+                            "VALUES (?,?,1,1,?,?,?) "
+                            "ON DUPLICATE KEY UPDATE use_count=use_count+1, attempt_count=attempt_count+1, "
+                            "correct_count=correct_count+?, last_used_at=?, updated_at=?",
+                            (tid, dbid, 1 - is_wrong, ts, ts, 1 - is_wrong, ts, ts),
+                        )
                 conn.commit()
                 self.send_json(200, {"ok": True})
                 return

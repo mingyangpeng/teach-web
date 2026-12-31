@@ -74,6 +74,17 @@ textarea{resize:vertical;line-height:1.6}
 .modal-backdrop{position:absolute;inset:0;background:rgba(15,23,42,.5)}
 .modal-dialog{position:relative;background:#fff;border-radius:16px;width:min(720px,100%);max-height:92vh;display:flex;flex-direction:column;overflow:hidden;box-shadow:0 24px 70px rgba(0,0,0,.28)}
 .modal-dialog.wide{width:min(900px,100%)}
+/* 知识点掌握度条形看板 */
+.mst-row{display:flex;align-items:center;gap:12px;padding:8px 12px;border-radius:10px;cursor:pointer}
+.mst-row:hover{background:#f5f7ff}
+.mst-name{width:170px;flex:none;font-size:13px;font-weight:600;color:#374151;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.mst-bar{flex:1;height:12px;background:#eef1f6;border-radius:99px;overflow:hidden}
+.mst-bar i{display:block;height:100%;border-radius:99px;transition:width .3s}
+.mst-bar i.ok{background:#16a34a}
+.mst-bar i.mid{background:#d97706}
+.mst-bar i.low{background:#dc2626}
+.mst-num{width:220px;flex:none;font-size:12px;color:#6b7280;text-align:right}
+.mst-ok{color:#16a34a}.mst-mid{color:#d97706}.mst-low{color:#dc2626}
 /* 勾选框行容器（智能选题通用） */
 .check-inline{display:flex;flex-wrap:wrap;gap:4px 14px}
 .check-inline label{display:inline-flex;align-items:center;gap:6px;font-size:13px;cursor:pointer;padding:3px 4px;border-radius:6px}
@@ -518,6 +529,19 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
     </div>
     <div class="stat" id="wrongStat"></div>
     <div id="wrongList" class="q-list"></div>
+    <div class="panel noprint" style="margin-top:16px">
+      <div class="panel-title">🎓 按学生查看历史错题</div>
+      <div class="hint">汇总该学生在全部练习记录中的错题（跨记录去重、按知识点标注），适合课前快速回顾某个学生的薄弱点。</div>
+      <div class="filters" style="margin-top:8px">
+        <div class="fld"><label>选择学生</label><select id="whStudent"><option value="">— 选择学生 —</option></select></div>
+        <div class="fld" style="display:flex;align-items:flex-end;gap:8px">
+          <button id="whPractice" class="btn btn-primary btn-sm">🔁 用历史错题重练</button>
+          <button id="whToBasket" class="btn btn-light btn-sm">🧺 加入组卷篮</button>
+        </div>
+      </div>
+      <div class="stat" id="whStat"></div>
+      <div id="whList"></div>
+    </div>
   </section>
 
   <section class="view" id="view-keyboard">
@@ -542,6 +566,11 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
   </section>
 
   <section class="view" id="view-stats">
+    <div class="panel">
+      <div class="panel-title">📊 知识点掌握度</div>
+      <div class="hint">基于学生的练习记录实时统计：答对率越高条越长（绿 ≥80% · 黄 ≥60% · 红 &lt;60%）。点击知识点可去题库针对出题。</div>
+      <div id="masteryBox" style="margin-top:14px"></div>
+    </div>
     <div class="panel">
       <div class="panel-title">知识点题量分布</div>
       <div class="hint">点击某个知识点可回到题库并自动按它筛选。之前录题时没填知识点的，可以一键从解析里自动识别补全。</div>
@@ -1212,7 +1241,7 @@ function mergeTags(existing, detected){
 
 let questions = [], parsedItems = [], paperQuestions = [], graded = false;
 let wrongIds = [], editImage = null, editAudio = null, editFiles = [];
-let currentUser = null, autoAdmin = false, students = [], activeStudentId = "", records = [], activeRecordId = null;
+let currentUser = null, autoAdmin = false, students = [], activeStudentId = "", records = [], allRecords = [], activeRecordId = null;
 const $ = s => document.querySelector(s);
 const $$ = s => Array.from(document.querySelectorAll(s));
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -1246,7 +1275,7 @@ $("#authForm").onsubmit=async ev=>{
 };
 $("#btnLogout").onclick=async()=>{
   try{ await api("/api/logout",{method:"POST",body:{}}); }catch(e){}
-  currentUser=null; questions=[]; students=[]; records=[]; wrongIds=[]; activeStudentId=""; activeRecordId=null;
+  currentUser=null; questions=[]; students=[]; records=[]; allRecords=[]; wrongIds=[]; activeStudentId=""; activeRecordId=null;
   renderAll(); applyUser(); openAuth();
 };
 function applyUser(){
@@ -1475,8 +1504,10 @@ $("#btnAddAccount").onclick=async()=>{
 
 async function fetchRecords(){
   if(!currentUser) return;
-  const d=await api("/api/records"+(activeStudentId?"?student_id="+activeStudentId:""));
-  records=d.records||[]; renderRecords();
+  const d=await api("/api/records");
+  allRecords=d.records||[];
+  records=activeStudentId?allRecords.filter(r=>String(r.student_id)===String(activeStudentId)):allRecords;
+  renderRecords(); renderStudentWrong(); renderMastery();
 }
 function renderRecords(){
   $("#recordStat").innerHTML=`当前学生 <b>${esc(students.find(s=>String(s.id)===String(activeStudentId))?.name||"未选择")}</b> · 打开记录 <b>${records.length}</b> 条`;
@@ -2953,6 +2984,71 @@ $("#btnWrongPractice").onclick=()=>{
   $("#view-practice").scrollIntoView({behavior:"smooth"});
 };
 
+/* ============ 按学生查看历史错题：跨练习记录聚合 ============ */
+function studentWrongMap(){
+  const m={};
+  allRecords.forEach(r=>{
+    if(!r.wrong_ids||!r.wrong_ids.length) return;
+    const name=r.student_name||"未命名学生";
+    const s=m[name]||(m[name]=new Set());
+    r.wrong_ids.forEach(id=>{ if(questions.some(q=>q.id===Number(id))) s.add(Number(id)); });
+  });
+  return m;
+}
+function renderStudentWrong(){
+  const sel=$("#whStudent"); if(!sel) return;
+  const prev=sel.value, map=studentWrongMap();
+  sel.innerHTML='<option value="">— 选择学生 —</option>'+Object.keys(map).sort().map(n=>`<option ${n===prev?"selected":""}>${esc(n)}</option>`).join("");
+  const box=$("#whList"), stat=$("#whStat");
+  const name=sel.value;
+  if(!name){ stat.innerHTML=""; box.innerHTML='<div class="hint">选择学生后，这里汇总他所有练习中的错题</div>'; return; }
+  const list=[...(map[name]||[])].map(id=>questions.find(q=>q.id===id)).filter(Boolean);
+  const recCount=allRecords.filter(r=>(r.student_name||"未命名学生")===name&&(r.wrong_ids||[]).length).length;
+  stat.innerHTML=`${esc(name)} · 历史错题 <b>${list.length}</b> 题（来自 ${recCount} 条练习记录，已去重）`;
+  if(!list.length){ box.innerHTML='<div class="empty"><h3>该学生暂无错题</h3></div>'; return; }
+  box.innerHTML=list.map(q=>{
+    const g=splitGrade(q.grade);
+    return `<article class="q-card wrong-card" data-id="${q.id}">
+      <div class="q-head"><span class="chip stage">${esc(g.stage||"")}</span><span class="chip">${esc(g.name||"")}</span><span class="chip type">${esc(q.qtype||"")}</span>
+        ${(q.tags||[]).map(t=>`<span class="chip">🏷 ${esc(t)}</span>`).join("")}
+        <div class="q-actions"><button class="btn btn-light btn-sm" data-wh="basket">${basketIds.has(q.id)?"✓ 已在篮中":"🧺 入篮"}</button></div></div>
+      <div class="q-stem">${nl(q.stem)}</div>
+      ${q.image?`<img class="q-img" src="${q.image}" alt="题干配图">`:""}
+      ${(q.options||[]).length?`<div class="q-opts">${q.options.map(nl).join("<br>")}</div>`:""}
+      <div class="wc-meta">${q.answer?'答案：'+esc(q.answer):""}${q.analysis?'　解析：'+nl(q.analysis):""}</div>
+    </article>`;
+  }).join("");
+  box.querySelectorAll("[data-wh=basket]").forEach(btn=>btn.onclick=()=>{
+    const id=Number(btn.closest(".q-card").dataset.id);
+    toggleBasket(id);
+    renderStudentWrong();
+  });
+}
+$("#whStudent").onchange=renderStudentWrong;
+$("#whPractice").onclick=()=>{
+  const name=$("#whStudent").value;
+  if(!name){ toast("请先选择学生"); return; }
+  const list=[...(studentWrongMap()[name]||[])].map(id=>questions.find(q=>q.id===id)).filter(Boolean);
+  if(!list.length){ toast("该学生暂无错题"); return; }
+  paperQuestions=list.slice(0,100); graded=false;
+  $("#paperMeta").textContent=`${name} · 历史错题重练 · 共 ${paperQuestions.length} 题`;
+  $("#pToolbar").hidden=false; $("#pScore").textContent="0"; $("#pProg").textContent="0/"+paperQuestions.length;
+  renderPaper();
+  $$(".tab").find(t=>t.dataset.view==="practice")?.click();
+  $("#view-practice").scrollIntoView({behavior:"smooth"});
+  toast("已生成 "+name+" 的错题重练卷");
+};
+$("#whToBasket").onclick=()=>{
+  const name=$("#whStudent").value;
+  if(!name){ toast("请先选择学生"); return; }
+  const list=[...(studentWrongMap()[name]||[])].map(id=>questions.find(q=>q.id===id)).filter(q=>q&&!basketIds.has(q.id));
+  if(!list.length){ toast("该学生错题都已入篮（或暂无错题）"); return; }
+  const sc=parseFloat($("#bkScore").value||5)||5;
+  list.forEach(q=>{ basketIds.add(q.id); basket.push({id:q.id,score:sc}); });
+  renderBasket(); renderBank(); renderStudentWrong();
+  toast("已加入 "+list.length+" 题");
+};
+
 /* ============ 重难点同屏 ============ */
 function renderKeyBoard(){
   const stage=$("#kbStage").value, grade=$("#kbGrade").value, level=$("#kbLevel").value;
@@ -2984,6 +3080,51 @@ function renderKeyBoard(){
 $("#kbPrint").onclick=()=>{ window.print(); };
 
 /* ============ 知识点统计 ============ */
+/* ============ 知识点掌握度看板：练习记录 → 每知识点答对率 ============ */
+function masteryData(){
+  const agg={};
+  allRecords.forEach(r=>{
+    if(r.status==="未判分") return;
+    const wrongSet=new Set((r.wrong_ids||[]).map(Number));
+    (r.question_ids||[]).forEach(qid=>{
+      const q=questions.find(x=>x.id===Number(qid)); if(!q) return;
+      const tags=(q.tags&&q.tags.length)?q.tags:["未标注知识点"];
+      tags.forEach(t=>{
+        const a=agg[t]||(agg[t]={attempts:0,wrongs:0});
+        a.attempts++; if(wrongSet.has(Number(qid))) a.wrongs++;
+      });
+    });
+  });
+  return Object.entries(agg).map(([name,v])=>({
+    name, attempts:v.attempts, wrongs:v.wrongs,
+    rate:v.attempts?1-v.wrongs/v.attempts:1
+  }));
+}
+function renderMastery(){
+  const box=$("#masteryBox");
+  if(!box) return;
+  const graded=allRecords.filter(r=>r.status!=="未判分");
+  if(!graded.length){
+    box.innerHTML='<div class="empty"><h3>还没有判分过的练习</h3><p>学生完成组卷练习并判分后，这里会按知识点统计答对率，帮您找到薄弱知识点</p></div>';
+    return;
+  }
+  const data=masteryData().sort((a,b)=>a.rate-b.rate);
+  box.innerHTML=data.map(d=>{
+    const pct=Math.round(d.rate*100);
+    const cls=d.rate>=0.8?"ok":d.rate>=0.6?"mid":"low";
+    return `<div class="mst-row" data-kp="${esc(d.name)}" title="点击去题库按该知识点筛选出题">
+      <div class="mst-name">${esc(d.name)}</div>
+      <div class="mst-bar"><i class="${cls}" style="width:${pct}%"></i></div>
+      <div class="mst-num"><b class="mst-${cls}">${pct}%</b> · ${d.attempts} 次作答 · 错 ${d.wrongs} 次</div>
+    </div>`;
+  }).join("");
+  box.querySelectorAll(".mst-row").forEach(el=>el.onclick=()=>{
+    $("#fKey").value=el.dataset.kp;
+    $$(".tab").find(t=>t.dataset.view==="bank")?.click();
+    renderBank(); toast("已按知识点「"+el.dataset.kp+"」筛选，可组卷针对性练习");
+  });
+}
+
 function renderStats(){
   const map={};
   questions.forEach(q=>(q.tags||[]).forEach(t=>{ t=String(t).trim(); if(t) map[t]=(map[t]||0)+1; }));
@@ -3508,7 +3649,7 @@ $$(".tab").forEach(t=>t.onclick=()=>{
   $$(".tab").forEach(x=>x.classList.remove("active")); t.classList.add("active");
   $$(".view").forEach(v=>v.classList.remove("active"));
   $("#view-"+t.dataset.view).classList.add("active");
-  if(t.dataset.view==="stats") renderStats();
+  if(t.dataset.view==="stats"){ renderStats(); fetchRecords(); }
   if(t.dataset.view==="category") renderCategory();
   if(t.dataset.view==="materials") fetchMaterials();
   if(t.dataset.view==="kp"){ fillKpFilterSelects(); fetchKp(); }
@@ -3518,7 +3659,7 @@ $$(".tab").forEach(t=>t.onclick=()=>{
   if(t.dataset.view==="records") fetchRecords();
   if(t.dataset.view==="user"){ renderStudentList(); applyUser(); }
   if(t.dataset.view==="accounts") fetchAccounts();
-  if(t.dataset.view==="wrong") renderWrong();
+  if(t.dataset.view==="wrong"){ renderWrong(); fetchRecords(); }
   if(t.dataset.view==="keyboard") renderKeyBoard();
   if(t.dataset.view==="my") renderMy();
 });
