@@ -217,11 +217,42 @@ def assignment_to_dict(row, question_count=None):
         ids = []
     if question_count is None:
         question_count = len(ids) if isinstance(ids, list) else 0
+    try:
+        deadline = row["deadline"] or ""
+    except (KeyError, IndexError):
+        deadline = ""
     return {
         "id": row["id"], "title": row["title"], "code": row["code"],
         "status": row["status"], "question_count": question_count,
         "created_at": row["created_at"], "updated_at": row["updated_at"],
+        "deadline": deadline,
     }
+
+
+DEADLINE_FMT = "%Y-%m-%d %H:%M"
+DEADLINE_RE = re.compile(r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+
+
+def valid_deadline(s):
+    """校验并归一化截止时间：接受 datetime-local 原值或 yyyy-MM-dd HH:mm，返回归一化串或 None。"""
+    s = str(s or "").strip().replace("T", " ")[:32]
+    if not DEADLINE_RE.match(s):
+        return None
+    try:
+        time.strptime(s, DEADLINE_FMT)
+    except ValueError:
+        return None
+    return s
+
+
+def deadline_expired(dl):
+    """now > deadline 视为过期；无截止时间永不过期。"""
+    if not dl:
+        return False
+    try:
+        return time.mktime(time.strptime(str(dl), DEADLINE_FMT)) < time.time()
+    except (ValueError, TypeError):
+        return False
 
 
 def now():
@@ -927,7 +958,9 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception:
                     ids = []
                 self.send_json(200, {"ok": True, "title": arow["title"],
-                                     "question_count": len(ids) if isinstance(ids, list) else 0})
+                                     "question_count": len(ids) if isinstance(ids, list) else 0,
+                                     "deadline": arow["deadline"] or "",
+                                     "expired": deadline_expired(arow["deadline"])})
                 return
             if path == "/api/assets/file":
                 # 媒体文件流：登录教师按归属放行；无会话时凭「有效作业口令」只读放行
@@ -1704,6 +1737,10 @@ class Handler(BaseHTTPRequestHandler):
                     "SELECT id FROM assignment_students WHERE assignment_id=? AND student_name=?",
                     (aid, name),
                 ).fetchone()
+                # 截止规则：过期后仅允许「已开始过」的学生继续作答，新学生拒绝进入
+                if not srow and deadline_expired(arow["deadline"]):
+                    self.send_error_json(400, "作业已过截止时间，无法作答")
+                    return
                 if srow:
                     # 同名重进：回到进行中，可继续作答 / 重新提交（旧明细在提交时覆盖）
                     conn.execute(
@@ -1748,6 +1785,10 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 if arow["status"] != "open":
                     self.send_error_json(400, "该作业已关闭，无法提交")
+                    return
+                # 截止规则：过期即截止，即使截止前已开始也统一拒绝（保证公平）
+                if deadline_expired(arow["deadline"]):
+                    self.send_error_json(400, "作业已过截止时间，无法提交")
                     return
                 aid, atid = arow["id"], arow["teacher_id"]
                 raw_answers = data.get("answers") if isinstance(data.get("answers"), list) else []
@@ -2700,6 +2741,13 @@ class Handler(BaseHTTPRequestHandler):
                 if not title:
                     self.send_error_json(400, "请填写作业标题")
                     return
+                dl_raw = str(data.get("deadline") or "").strip()
+                deadline = ""
+                if dl_raw:
+                    deadline = valid_deadline(dl_raw)
+                    if not deadline:
+                        self.send_error_json(400, "截止时间格式不合法，应为 yyyy-MM-dd HH:mm")
+                        return
                 ids_raw = data.get("question_ids")
                 if not isinstance(ids_raw, list) or not ids_raw:
                     self.send_error_json(400, "请至少选择一道题目")
@@ -2721,14 +2769,14 @@ class Handler(BaseHTTPRequestHandler):
                 code = gen_assignment_code(conn)
                 stamp2 = now()
                 cur = conn.execute(
-                    """INSERT INTO assignments(teacher_id,client_id,title,code,question_ids_json,status,created_at,updated_at)
-                       VALUES(?,?,?,?,?,?,?,?)""",
-                    (tid, "", title, code, json.dumps(qids, ensure_ascii=False), "open", stamp2, stamp2),
+                    """INSERT INTO assignments(teacher_id,client_id,title,code,question_ids_json,status,deadline,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?)""",
+                    (tid, "", title, code, json.dumps(qids, ensure_ascii=False), "open", deadline, stamp2, stamp2),
                 )
                 conn.commit()
                 self.send_json(200, {"ok": True, "assignment": {
                     "id": cur.lastrowid, "title": title, "code": code,
-                    "question_count": len(qids), "created_at": stamp2}})
+                    "question_count": len(qids), "created_at": stamp2, "deadline": deadline}})
                 return
 
             if path == "/api/assignments/set-status":

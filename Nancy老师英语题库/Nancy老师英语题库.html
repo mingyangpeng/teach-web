@@ -1142,6 +1142,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
     <div id="pubStepForm">
       <div class="modal-body">
         <div class="fld"><label>作业标题</label><input id="pubTitle" placeholder="如 五年级一般过去时专项练习"></div>
+        <div class="fld"><label>截止时间（可选，留空为不限期）</label><input id="pubDeadline" type="datetime-local"></div>
         <div class="stat" id="pubCount" style="margin-top:10px"></div>
         <div class="hint">发布后学生会得到一个口令码，在 <b>本页地址 + /student</b> 输入口令码即可作答；发布成功后可在「教师与学生 → 📋 作业管理」查看进度、开放/关闭作业。</div>
       </div>
@@ -4512,6 +4513,7 @@ function pubOpen(){
   if(!basket.length){ toast("组卷篮是空的，先去「题库管理」加题入篮"); return; }
   const d=new Date(), p=n=>String(n).padStart(2,"0");
   $("#pubTitle").value="英语练习 "+d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate());
+  $("#pubDeadline").value="";
   $("#pubCount").innerHTML=`篮中共 <b>${basket.length}</b> 题 · 总分 <b>${Math.round(basket.reduce((s,b)=>s+(b.score||0),0)*10)/10}</b> 分`;
   $("#pubStepForm").hidden=false; $("#pubStepDone").hidden=true; $("#pubSubmit").disabled=false;
   $("#publishModal").hidden=false;
@@ -4524,9 +4526,11 @@ $("#pubSubmit").onclick=async()=>{
   if(!title){ toast("请填写作业标题"); return; }
   const ids=basket.map(b=>b.id).filter(Boolean);
   if(!ids.length){ toast("组卷篮里没有可用题目"); return; }
+  const dlRaw=($("#pubDeadline").value||"").trim();
+  const deadline=dlRaw?dlRaw.replace("T"," "):"";
   $("#pubSubmit").disabled=true;
   try{
-    const d=await api("/api/assignments",{method:"POST",body:{title,question_ids:ids}});
+    const d=await api("/api/assignments",{method:"POST",body:{title,question_ids:ids,deadline}});
     const a=d.assignment||{};
     $("#pubCode").textContent=a.code||"------";
     $("#pubDoneTitle").textContent="《"+(a.title||title)+"》· 共 "+(a.question_count??ids.length)+" 题";
@@ -4540,6 +4544,13 @@ $("#pubSubmit").onclick=async()=>{
 };
 
 let assignments=[];
+// 截止展示：状态开放但 deadline 已过 → 前端标红「已过期」
+function asgDeadlineExpired(a){
+  if(!a||a.status!=="open"||!a.deadline) return false;
+  const ts=new Date(String(a.deadline).replace(" ","T")).getTime();
+  return !isNaN(ts)&&ts<Date.now();
+}
+function asgDeadlineText(a){ return a&&a.deadline?esc(String(a.deadline).slice(0,16)):"不限"; }
 async function fetchAssignments(){
   const wrap=$("#asgListWrap");
   try{
@@ -4551,11 +4562,12 @@ async function fetchAssignments(){
 function renderAssignments(){
   const wrap=$("#asgListWrap");
   if(!assignments.length){ wrap.innerHTML='<div class="hint">还没有发布过作业。去「组卷篮」选题后点「📤 发布作业」。</div>'; return; }
-  wrap.innerHTML=`<table class="asg-table"><thead><tr><th>标题</th><th>口令码</th><th>状态</th><th>已交 / 总人数</th><th>题目数</th><th>平均分</th><th>创建时间</th><th>操作</th></tr></thead><tbody>`+
+  wrap.innerHTML=`<table class="asg-table"><thead><tr><th>标题</th><th>口令码</th><th>状态</th><th>截止</th><th>已交 / 总人数</th><th>题目数</th><th>平均分</th><th>创建时间</th><th>操作</th></tr></thead><tbody>`+
     assignments.map(a=>`<tr>
       <td style="font-weight:600">${esc(a.title)}</td>
       <td><span class="chip">${esc(a.code||"—")}</span></td>
-      <td>${a.status==="closed"?'<span class="chip asg-closed">已关闭</span>':'<span class="chip asg-open">开放中</span>'}</td>
+      <td>${a.status==="closed"?'<span class="chip asg-closed">已关闭</span>':(asgDeadlineExpired(a)?'<span class="chip" style="background:#fee2e2;color:#b91c1c">已过期</span>':'<span class="chip asg-open">开放中</span>')}</td>
+      <td>${asgDeadlineText(a)}</td>
       <td>${a.submitted_count??0} / ${a.total_count??0}</td>
       <td>${a.question_count??0}</td>
       <td>${a.avg_score==null?"—":a.avg_score}</td>
@@ -4594,7 +4606,7 @@ async function asgDetail(id){
     $("#asgdExport").onclick=()=>exportAsgCsv(a.id);
     const submitted=a.submitted_count!=null?a.submitted_count:students.filter(s=>s.status==="已提交").length;
     $("#asgdTitle").textContent="作业详情 · "+(a.title||"");
-    $("#asgdStat").innerHTML=`<span>口令码 <b>${esc(a.code||"—")}</b></span><span>已提交 <b>${submitted}</b> / ${students.length}</span><span>题目数 <b>${a.question_count??perQ.length}</b></span>`;
+    $("#asgdStat").innerHTML=`<span>口令码 <b>${esc(a.code||"—")}</b></span><span>截止 <b style="color:${asgDeadlineExpired(a)?"#b91c1c":"inherit"}">${asgDeadlineText(a)}${asgDeadlineExpired(a)?"（已过期）":""}</b></span><span>已提交 <b>${submitted}</b> / ${students.length}</span><span>题目数 <b>${a.question_count??perQ.length}</b></span>`;
     $("#asgdStudents").innerHTML=`<thead><tr><th>姓名</th><th>状态</th><th>得分</th><th>提交时间</th><th>操作</th></tr></thead><tbody>`+
       (students.length?students.map(s=>`<tr>
         <td>${s.status==="已提交"?stuLink(s.student_name):`<span style="font-weight:600">${esc(s.student_name)}</span>`}</td>

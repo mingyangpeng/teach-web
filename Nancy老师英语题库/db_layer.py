@@ -494,6 +494,7 @@ MYSQL_EXTRA_COLUMNS = {
     ],
     "teachers": [("is_admin", "TINYINT(1) NOT NULL DEFAULT 0")],
     "questions": [("stem_hash", "VARCHAR(64) NOT NULL DEFAULT ''")],
+    "assignments": [("deadline", "VARCHAR(32) NOT NULL DEFAULT ''")],
 }
 
 

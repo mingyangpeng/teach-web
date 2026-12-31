@@ -281,6 +281,8 @@
   }
   .q-textarea:focus { border-color: var(--primary); box-shadow: var(--ring); }
   .submit-bar { padding: 8px 0 24px; }
+  .deadline-info { font-size: 13px; color: #475569; margin: 8px 0 0; text-align: center; }
+  .deadline-info.expired { color: #dc2626; font-weight: 700; }
 
   /* ===== 结果页 ===== */
   .result-score-card {
@@ -398,6 +400,7 @@
     <input id="name-input" class="field-input" type="text" autocomplete="off"
            maxlength="20" placeholder="请输入姓名">
     <button id="btn-enter" class="btn btn-primary" type="button">进入答题</button>
+    <div id="enter-deadline" class="deadline-info" hidden></div>
     <div id="enter-error" class="error-msg" role="alert"></div>
   </div>
 </div>
@@ -407,6 +410,7 @@
   <header class="quiz-header">
     <h1 id="quiz-title">英语作业</h1>
     <div class="quiz-meta">
+      <span id="quiz-deadline"></span>
       <span id="quiz-progress">0/0</span>
       <span id="quiz-name">同学</span>
     </div>
@@ -449,7 +453,9 @@
     timeSpent: {},      // id -> 累计作答秒数
     results: null,
     score: 0,
-    total: 0
+    total: 0,
+    deadline: '',       // 截止时间 "yyyy-MM-dd HH:mm"（空 = 不限期）
+    expired: false      // 服务器判定的过期状态
   };
 
   // ---------- 工具 ----------
@@ -476,6 +482,46 @@
 
   function setLoading(on) {
     $('loading-mask').classList.toggle('show', !!on);
+  }
+
+  // 截止时间展示格式：MM-DD HH:mm
+  function fmtDeadline(s) { return String(s || '').slice(5, 16); }
+
+  // 渲染进入页截止信息：剩余 x 小时 y 分 / 红色「已截止」并禁用进入按钮
+  function renderDeadline() {
+    var el = $('enter-deadline');
+    var btn = $('btn-enter');
+    if (!state.deadline) { el.hidden = true; el.textContent = ''; return; }
+    var ts = new Date(state.deadline.replace(' ', 'T')).getTime();
+    if (isNaN(ts)) { el.hidden = true; el.textContent = ''; return; }
+    el.hidden = false;
+    if (Date.now() >= ts) {
+      state.expired = true;
+      el.textContent = '已截止（' + fmtDeadline(state.deadline) + '）';
+      el.classList.add('expired');
+    } else {
+      state.expired = false;
+      var mins = Math.floor((ts - Date.now()) / 60000);
+      var h = Math.floor(mins / 60), m = mins % 60;
+      var left = h > 0 ? '剩余 ' + h + ' 小时 ' + m + ' 分' : '剩余 ' + m + ' 分钟';
+      el.textContent = '截止：' + fmtDeadline(state.deadline) + '（' + left + '）';
+      el.classList.remove('expired');
+    }
+    btn.disabled = state.expired;
+  }
+
+  // 口令输满 6 位后探询作业信息，用于进入页展示截止与倒计时（失败静默）
+  function probeDeadline() {
+    var code = $('code-input').value.trim().toUpperCase();
+    if (code.length !== 6) { state.deadline = ''; renderDeadline(); return; }
+    api('/api/answer/' + encodeURIComponent(code))
+      .then(function (data) {
+        if (code !== $('code-input').value.trim().toUpperCase()) { return; }
+        state.deadline = data.deadline || '';
+        state.expired = !!data.expired;
+        renderDeadline();
+      })
+      .catch(function () { state.deadline = ''; renderDeadline(); });
   }
 
   function validCodeChar(ch) {
@@ -521,6 +567,12 @@
     var v = this.value.toUpperCase().split('').filter(validCodeChar).join('');
     if (v !== this.value) { this.value = v; }
     hideError('enter-error');
+    // 口令变化：重置截止展示并重新探询
+    state.deadline = '';
+    state.expired = false;
+    $('btn-enter').disabled = false;
+    renderDeadline();
+    probeDeadline();
   });
 
   $('name-input').addEventListener('input', function () {
@@ -552,6 +604,13 @@
         state.name = name;
         state.title = data.title || '英语作业';
         state.questionCount = data.question_count || 0;
+        state.deadline = data.deadline || '';
+        state.expired = !!data.expired;
+        renderDeadline();
+        if (data.expired) {
+          showError('enter-error', '作业已过截止时间，无法作答');
+          return;
+        }
         // 第二步：开始答题，拉取题目
         return api('/api/answer/' + encodeURIComponent(code) + '/start', {
           method: 'POST',
@@ -560,12 +619,14 @@
         });
       })
       .then(function (data) {
+        if (!data) { return; }
         state.title = data.title || state.title;
         state.questions = (data.questions || []).slice();
         if (!state.questions.length) {
           showError('enter-error', '该作业暂无题目，请联系老师');
           return;
         }
+        $('quiz-deadline').textContent = state.deadline ? '截止：' + fmtDeadline(state.deadline) : '';
         buildQuiz();
         showView('view-quiz');
       })
@@ -879,6 +940,7 @@
           showError('result-error', '该作业暂无题目');
           return;
         }
+        $('quiz-deadline').textContent = state.deadline ? '截止：' + fmtDeadline(state.deadline) : '';
         buildQuiz();
         showView('view-quiz');
       })
@@ -887,6 +949,11 @@
       })
       .then(function () { setLoading(false); });
   });
+
+  // 每分钟刷新进入页倒计时（截止后自动变红并禁用进入按钮）
+  setInterval(function () {
+    if (state.deadline) { renderDeadline(); }
+  }, 60000);
 
 })();
 </script>
