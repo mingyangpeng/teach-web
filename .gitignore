@@ -1,0 +1,26 @@
+# 教学资料与个人笔记（仓库为 public，避免学生内容外泄）
+data/
+2026-12-14.md
+
+# 系统与 IDE
+.DS_Store
+.workbuddy/
+*.genie
+
+# 会话记录与本地日志
+会话记录/
+
+# Python 缓存
+__pycache__/
+*.py[cod]
+
+# 环境变量（含数据库密码）
+Nancy老师英语题库/.env
+
+# 本地数据库与上传文件（含OCR临时文件与编译产物）
+Nancy老师英语题库/data/question_bank.db*
+Nancy老师英语题库/data/uploads/
+Nancy老师英语题库/data/.ocr_tmp/
+Nancy老师英语题库/backups/
+Nancy老师英语题库/.vision_ocr
+Nancy老师英语题库/.vision_ocr.swift

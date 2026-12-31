@@ -1,0 +1,1442 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""Nancy 老师英语题库 · 教学服务（Python 标准库 + Docker MySQL）
+
+启动：python3 server.py
+默认地址：http://127.0.0.1:8765
+数据库：Docker MySQL 8.0（127.0.0.1:3307/teach_web），环境变量见 db_layer.py
+"""
+
+import base64
+import hashlib
+import hmac
+import io
+import json
+import mimetypes
+import os
+import secrets
+import shutil
+import tempfile
+import time
+import unicodedata
+import zipfile
+from http.cookies import SimpleCookie
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import parse_qs, quote, unquote, urlparse
+
+import db_layer
+import doc_tools
+
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+HTML_FILE = os.path.join(APP_DIR, "Nancy老师英语题库.html")
+UPLOAD_DIR = os.path.join(APP_DIR, "data", "uploads")
+HOST = os.environ.get("HOST", "127.0.0.1")
+PORT = int(os.environ.get("PORT", "8765"))
+SESSION_DAYS = 30
+PBKDF2_ROUNDS = 200000
+MAX_BODY = 80 * 1024 * 1024
+# 默认关闭登录校验，自动以管理员身份进入；高并发/公网部署时设 AUTO_ADMIN=0 恢复账号登录
+AUTO_ADMIN = os.environ.get("AUTO_ADMIN", "1") != "0"
+
+CATEGORIES = {
+    "选择题": "基础客观题", "首字母填空": "基础客观题", "用单词适当形式填空": "基础客观题",
+    "听力": "听说专项", "补全对话": "听说专项",
+    "常规阅读": "阅读理解", "任务型阅读": "阅读理解", "七选五": "阅读理解",
+    "完形填空": "语篇综合与表达", "语法填空": "语篇综合与表达",
+    "简答题": "语篇综合与表达", "书面表达": "语篇综合与表达", "按要求改句子": "语篇综合与表达",
+}
+
+
+def category_of(qtype, fallback=""):
+    return CATEGORIES.get(qtype, fallback or "未分类")
+
+
+def now():
+    return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
+
+
+def stem_hash(stem):
+    """题干归一化指纹：NFKC + 去空白标点大小写，用于精确去重。"""
+    s = unicodedata.normalize("NFKC", str(stem or "")).lower()
+    s = "".join(ch for ch in s if ch.isalnum())
+    return hashlib.sha1(s.encode("utf-8")).hexdigest()
+
+
+def db():
+    return db_layer.MySQLConn()
+
+
+def init_db():
+    os.makedirs(UPLOAD_DIR, exist_ok=True)
+    conn = db()
+    db_layer.init_schema(conn)
+    admin = conn.execute("SELECT id, is_admin FROM teachers WHERE username='nancy'").fetchone()
+    if not admin:
+        salt = secrets.token_hex(16)
+        conn.execute(
+            """INSERT INTO teachers(username,password_hash,salt,display_name,school,subject,note,is_admin,created_at,last_login_at,login_count)
+               VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+            ("nancy", hash_password("nancy123", salt), salt, "Nancy", "", "英语", "", 1, now(), "", 0),
+        )
+    elif not admin["is_admin"]:
+        conn.execute("UPDATE teachers SET is_admin=1 WHERE id=?", (admin["id"],))
+    conn.commit()
+    for t in conn.execute("SELECT id FROM teachers").fetchall():
+        sync_kp_from_questions(conn, t["id"])
+        # 预置常用地区字典（幂等）
+        for name in ["全国", "上海", "北京", "江苏", "浙江", "广东", "山东", "其他"]:
+            ensure_region(conn, t["id"], name)
+    for r in conn.execute("SELECT id, stem FROM questions WHERE stem_hash=''").fetchall():
+        conn.execute("UPDATE questions SET stem_hash=? WHERE id=?", (stem_hash(r["stem"]), r["id"]))
+    conn.commit()
+    conn.close()
+
+
+def hash_password(password, salt):
+    return hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), salt.encode("utf-8"), PBKDF2_ROUNDS).hex()
+
+
+def public_teacher(row):
+    return {
+        "id": row["id"],
+        "username": row["username"],
+        "display_name": row["display_name"],
+        "school": row["school"],
+        "subject": row["subject"],
+        "note": row["note"],
+        "last_active_student_id": row["last_active_student_id"],
+        "created_at": row["created_at"],
+        "last_login_at": row["last_login_at"],
+        "login_count": row["login_count"],
+        "is_admin": bool(row["is_admin"]),
+    }
+
+
+def account_to_dict(row):
+    return {
+        "id": row["id"], "username": row["username"],
+        "display_name": row["display_name"], "is_admin": bool(row["is_admin"]),
+        "login_count": row["login_count"], "last_login_at": row["last_login_at"],
+        "created_at": row["created_at"],
+    }
+
+
+def question_to_dict(row):
+    def load_json(text, default):
+        try:
+            value = json.loads(text or "")
+            return value if isinstance(value, default) else default()
+        except Exception:
+            return default()
+    return {
+        "id": row["client_id"],
+        "stage": row["stage"], "grade": row["grade"],
+        "difficulty": row["difficulty"], "qtype": row["qtype"],
+        "category": row["category"], "stem": row["stem"],
+        "options": load_json(row["options_json"], list),
+        "answer": row["answer"], "analysis": row["analysis"],
+        "tags": load_json(row["tags_json"], list),
+        "level": row["level"], "image": row["image"], "audio": row["audio"],
+        "files": load_json(row["files_json"], list),
+        "source": row["source"], "createdAt": row["created_at"],
+    }
+
+
+def record_to_dict(row, student_name=""):
+    def load_json(text, default):
+        try:
+            value = json.loads(text or "")
+            return value if isinstance(value, default) else default()
+        except Exception:
+            return default()
+    return {
+        "id": row["id"], "student_id": row["student_id"],
+        "student_name": student_name, "title": row["title"],
+        "filter": load_json(row["filter_json"], dict),
+        "question_ids": load_json(row["question_ids_json"], list),
+        "wrong_ids": load_json(row["wrong_ids_json"], list),
+        "score": row["score"], "total": row["total"], "status": row["status"],
+        "opened_at": row["opened_at"], "updated_at": row["updated_at"],
+    }
+
+
+def ensure_kp(conn, tid, name):
+    name = str(name or "").strip()[:120]
+    if not name:
+        return 0
+    row = conn.execute("SELECT id FROM knowledge_points WHERE teacher_id=? AND name=?", (tid, name)).fetchone()
+    if row:
+        return row["id"]
+    conn.execute(
+        "INSERT INTO knowledge_points(teacher_id,name,parent_id,category,sort_order,created_at) VALUES(?,?,0,'',0,?)",
+        (tid, name, now()),
+    )
+    row = conn.execute("SELECT id FROM knowledge_points WHERE teacher_id=? AND name=?", (tid, name)).fetchone()
+    return row["id"] if row else 0
+
+
+def sync_question_kps(conn, tid, qid, tags):
+    """把题目的 tags 同步为规范化关联表，并回写 tags_json 保持一致。"""
+    names = []
+    for t in (tags or []):
+        t = str(t or "").strip()[:120]
+        if t and t not in names:
+            names.append(t)
+    kp_ids = [ensure_kp(conn, tid, n) for n in names]
+    conn.execute("DELETE FROM question_kp WHERE question_id=? AND teacher_id=?", (qid, tid))
+    for kid in kp_ids:
+        if kid:
+            conn.execute("INSERT INTO question_kp(teacher_id,question_id,kp_id) VALUES(?,?,?)", (tid, qid, kid))
+    conn.execute("UPDATE questions SET tags_json=? WHERE id=? AND teacher_id=?", (json.dumps(names, ensure_ascii=False), qid, tid))
+    return names
+
+
+def sync_kp_from_questions(conn, tid):
+    """启动时把历史 tags_json 迁移到知识点主表与关联表（幂等）。"""
+    rows = conn.execute("SELECT id, tags_json FROM questions WHERE teacher_id=?", (tid,)).fetchall()
+    for r in rows:
+        try:
+            tags = json.loads(r["tags_json"] or "[]")
+        except Exception:
+            tags = []
+        if not isinstance(tags, list):
+            tags = []
+        names = [str(t or "").strip()[:120] for t in tags]
+        names = [t for t in names if t]
+        for n in dict.fromkeys(names):
+            kid = ensure_kp(conn, tid, n)
+            if not kid:
+                continue
+            exists = conn.execute("SELECT 1 FROM question_kp WHERE question_id=? AND kp_id=?", (r["id"], kid)).fetchone()
+            if not exists:
+                conn.execute("INSERT INTO question_kp(teacher_id,question_id,kp_id) VALUES(?,?,?)", (tid, r["id"], kid))
+    conn.commit()
+
+
+GRADE_CODES = {
+    "K1": ("幼儿园", "小班"), "K2": ("幼儿园", "中班"), "K3": ("幼儿园", "大班"),
+    "P1": ("小学", "一年级"), "P2": ("小学", "二年级"), "P3": ("小学", "三年级"),
+    "P4": ("小学", "四年级"), "P5": ("小学", "五年级"), "P6": ("小学", "六年级"),
+    "J7": ("初中", "七年级"), "J8": ("初中", "八年级"), "J9": ("初中", "九年级"),
+    "S1": ("高中", "高一"), "S2": ("高中", "高二"), "S3": ("高中", "高三"),
+    "U1": ("大学", "大一"), "U2": ("大学", "大二"), "U3": ("大学", "大三"),
+    "U4": ("大学", "大四"), "U5": ("大学", "研究生"),
+}
+GRADE_NAME_TO_CODE = {stage + "·" + name: code for code, (stage, name) in GRADE_CODES.items()}
+
+
+def parse_grade_string(text):
+    t = str(text or "")
+    if " · " in t:
+        stage, name = t.split(" · ", 1)
+        return stage.strip(), name.strip()
+    return "", t.strip()
+
+
+def grade_code_of(stage, name):
+    return GRADE_NAME_TO_CODE.get((stage or "").strip() + "·" + (name or "").strip(), "")
+
+
+def ensure_region(conn, tid, name):
+    name = str(name or "").strip()[:64]
+    if not name:
+        return 0
+    row = conn.execute("SELECT id FROM regions WHERE teacher_id=? AND name=?", (tid, name)).fetchone()
+    if row:
+        return row["id"]
+    conn.execute("INSERT INTO regions(teacher_id,name,created_at) VALUES(?,?,?)", (tid, name, now()))
+    row = conn.execute("SELECT id FROM regions WHERE teacher_id=? AND name=?", (tid, name)).fetchone()
+    return row["id"] if row else 0
+
+
+def ensure_textbook(conn, tid, name, stage=""):
+    name = str(name or "").strip()[:128]
+    if not name:
+        return 0
+    stage = str(stage or "")
+    row = conn.execute(
+        "SELECT id FROM textbooks WHERE teacher_id=? AND name=? AND stage=?", (tid, name, stage)
+    ).fetchone()
+    if row:
+        return row["id"]
+    conn.execute(
+        "INSERT INTO textbooks(teacher_id,name,stage,created_at) VALUES(?,?,?,?)", (tid, name, stage, now())
+    )
+    row = conn.execute(
+        "SELECT id FROM textbooks WHERE teacher_id=? AND name=? AND stage=?", (tid, name, stage)
+    ).fetchone()
+    return row["id"] if row else 0
+
+
+def set_question_grades(conn, tid, qid, codes):
+    conn.execute("DELETE FROM question_grades WHERE question_id=?", (qid,))
+    for code in dict.fromkeys(str(c or "").strip() for c in codes if str(c or "").strip()):
+        info = GRADE_CODES.get(code)
+        if not info:
+            continue
+        conn.execute(
+            "INSERT INTO question_grades(teacher_id,question_id,grade_code,stage,grade_name) VALUES(?,?,?,?,?)",
+            (tid, qid, code, info[0], info[1]),
+        )
+
+
+def set_question_regions(conn, tid, qid, names):
+    conn.execute("DELETE FROM question_regions WHERE question_id=?", (qid,))
+    for n in dict.fromkeys(str(x or "").strip() for x in names if str(x or "").strip()):
+        rid = ensure_region(conn, tid, n)
+        if not rid:
+            continue
+        exists = conn.execute(
+            "SELECT 1 FROM question_regions WHERE question_id=? AND region_id=?", (qid, rid)
+        ).fetchone()
+        if not exists:
+            conn.execute(
+                "INSERT INTO question_regions(teacher_id,question_id,region_id) VALUES(?,?,?)", (tid, qid, rid)
+            )
+
+
+def set_question_units(conn, tid, qid, book, stage, unit_no, unit_name, page_no):
+    conn.execute("DELETE FROM question_units WHERE question_id=?", (qid,))
+    bid = ensure_textbook(conn, tid, book, stage)
+    if not bid:
+        return
+    conn.execute(
+        "INSERT INTO question_units(teacher_id,question_id,textbook_id,unit_no,unit_name,page_no) VALUES(?,?,?,?,?,?)",
+        (tid, qid, bid, str(unit_no or ""), str(unit_name or ""), str(page_no or "")),
+    )
+
+
+def load_question_meta(conn, tid):
+    """批量取题目的多年级/地区/教材信息，按 question_id 返回。"""
+    meta = {}
+    for r in conn.execute(
+        "SELECT question_id,grade_code,stage,grade_name FROM question_grades WHERE teacher_id=?", (tid,)
+    ).fetchall():
+        m = meta.setdefault(r["question_id"], {"grades": [], "regions": [], "textbook": None})
+        m["grades"].append({"code": r["grade_code"], "stage": r["stage"], "name": r["grade_name"]})
+    for r in conn.execute(
+        """SELECT qr.question_id, rg.name FROM question_regions qr
+           JOIN regions rg ON rg.id=qr.region_id WHERE qr.teacher_id=? ORDER BY rg.id""",
+        (tid,),
+    ).fetchall():
+        meta.setdefault(r["question_id"], {"grades": [], "regions": [], "textbook": None})["regions"].append(r["name"])
+    for r in conn.execute(
+        """SELECT qu.question_id, t.name AS book, qu.unit_no, qu.unit_name, qu.page_no
+           FROM question_units qu JOIN textbooks t ON t.id=qu.textbook_id WHERE qu.teacher_id=?""",
+        (tid,),
+    ).fetchall():
+        meta.setdefault(r["question_id"], {"grades": [], "regions": [], "textbook": None})["textbook"] = {
+            "name": r["book"], "unit_no": r["unit_no"], "unit_name": r["unit_name"], "page_no": r["page_no"],
+        }
+    return meta
+
+
+def refresh_tags_from_kp(conn, tid, qids):
+    """按关联表重算题目的 tags_json，保证两种存储始终一致。"""
+    for qid in set(qids):
+        rows = conn.execute(
+            """SELECT k.name FROM question_kp qk JOIN knowledge_points k ON k.id=qk.kp_id
+               WHERE qk.question_id=? AND qk.teacher_id=? ORDER BY k.id""",
+            (qid, tid),
+        ).fetchall()
+        names = [r["name"] for r in rows]
+        conn.execute("UPDATE questions SET tags_json=? WHERE id=? AND teacher_id=?",
+                     (json.dumps(names, ensure_ascii=False), qid, tid))
+
+
+def material_to_dict(row):
+    cols = row.keys()
+    def g(k, default=""):
+        return row[k] if k in cols else default
+    kind = g("kind") or doc_tools.kind_of(row["name"], row["mime"])
+    return {
+        "id": row["id"], "name": row["name"], "url": "/files/" + row["stored_name"],
+        "mime": row["mime"], "size": row["size"], "grade": row["grade"],
+        "category": row["category"], "note": row["note"], "created_at": row["created_at"],
+        "kind": kind,
+        "student_name": g("student_name"),
+        "homework_status": g("homework_status"),
+        "score": g("score"),
+        "feedback": g("feedback"),
+        "graded_at": g("graded_at"),
+        "updated_at": g("updated_at"),
+        "previewable": doc_tools.ext_of(row["name"]) in doc_tools.PREVIEWABLE_EXTS,
+        "ocrable": doc_tools.ext_of(row["name"]) in doc_tools.IMAGE_EXTS or doc_tools.ext_of(row["name"]) == ".pdf",
+    }
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "NancyQuestionBank/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    # ---------- helpers ----------
+    def send_json(self, status, obj, headers=None):
+        body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_error_json(self, status, message):
+        self.send_json(status, {"ok": False, "error": message})
+
+    def send_binary(self, body, ctype, filename):
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Disposition", "attachment; filename*=UTF-8''" + quote(filename))
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def read_json(self):
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > MAX_BODY:
+            raise ValueError("请求内容过大")
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            return json.loads(raw.decode("utf-8") or "{}")
+        except Exception:
+            raise ValueError("请求格式不是合法 JSON")
+
+    def cookie_token(self):
+        raw = self.headers.get("Cookie") or ""
+        try:
+            cookie = SimpleCookie()
+            cookie.load(raw)
+            morsel = cookie.get("session_token")
+            return morsel.value if morsel else ""
+        except Exception:
+            return ""
+
+    def current_teacher(self, conn):
+        if AUTO_ADMIN:
+            row = conn.execute("SELECT * FROM teachers WHERE is_admin=1 ORDER BY id LIMIT 1").fetchone()
+            if not row:
+                row = conn.execute("SELECT * FROM teachers WHERE username='nancy'").fetchone()
+            return row
+        token = self.cookie_token()
+        if not token:
+            return None
+        row = conn.execute(
+            """SELECT t.* FROM sessions s JOIN teachers t ON t.id=s.teacher_id
+               WHERE s.token=? AND s.expires_at>?""",
+            (token, int(time.time())),
+        ).fetchone()
+        return row
+
+    def require_teacher(self, conn):
+        teacher = self.current_teacher(conn)
+        if not teacher:
+            self.send_error_json(401, "请先以教师账号登录")
+            return None
+        return teacher
+
+    def set_session_cookie(self, token):
+        max_age = SESSION_DAYS * 86400
+        return {
+            "Set-Cookie": "session_token=%s; Path=/; HttpOnly; SameSite=Lax; Max-Age=%d" % (token, max_age)
+        }
+
+    def new_session(self, conn, teacher_id):
+        token = secrets.token_urlsafe(32)
+        conn.execute(
+            "INSERT INTO sessions(token,teacher_id,created_at,expires_at) VALUES(?,?,?,?)",
+            (token, teacher_id, now(), int(time.time()) + SESSION_DAYS * 86400),
+        )
+        return token
+
+    def serve_static(self, path):
+        rel = unquote(path)
+        if rel in ("/", "", "/index.html"):
+            filename = HTML_FILE
+        elif rel.startswith("/api/"):
+            self.send_error_json(404, "接口不存在")
+            return
+        elif rel.startswith("/files/"):
+            filename = os.path.join(UPLOAD_DIR, os.path.basename(rel))
+        elif rel.startswith("/vendor/"):
+            filename = os.path.join(APP_DIR, "vendor", os.path.basename(rel))
+        else:
+            base = os.path.basename(rel)
+            filename = os.path.join(APP_DIR, base)
+        if not os.path.isfile(filename):
+            self.send_error_json(404, "页面不存在")
+            return
+        with open(filename, "rb") as f:
+            body = f.read()
+        if filename.endswith((".html", ".htm")):
+            ctype = "text/html; charset=utf-8"
+        else:
+            ctype = mimetypes.guess_type(filename)[0] or "application/octet-stream"
+        self.send_response(200)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    # ---------- routes ----------
+    def do_GET(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        if not path.startswith("/api/"):
+            self.serve_static(path)
+            return
+        conn = db()
+        try:
+            if path == "/api/me":
+                teacher = self.require_teacher(conn)
+                if not teacher:
+                    return
+                qn = conn.execute("SELECT COUNT(*) FROM questions WHERE teacher_id=?", (teacher["id"],)).fetchone()[0]
+                sn = conn.execute("SELECT COUNT(*) FROM students WHERE teacher_id=?", (teacher["id"],)).fetchone()[0]
+                me = public_teacher(teacher)
+                me["question_count"] = qn
+                me["student_count"] = sn
+                self.send_json(200, {"ok": True, "user": me, "auto_admin": AUTO_ADMIN})
+                return
+            teacher = self.require_teacher(conn)
+            if not teacher:
+                return
+            tid = teacher["id"]
+            if path == "/api/questions":
+                rows = conn.execute("SELECT * FROM questions WHERE teacher_id=? ORDER BY created_at DESC", (tid,)).fetchall()
+                meta = load_question_meta(conn, tid)
+                out = []
+                for r in rows:
+                    d = question_to_dict(r)
+                    m = meta.get(r["id"], {})
+                    d["grades"] = m.get("grades", [])
+                    d["regions"] = m.get("regions", [])
+                    d["textbook"] = m.get("textbook")
+                    out.append(d)
+                self.send_json(200, {"ok": True, "questions": out})
+            elif path == "/api/regions":
+                regs = [r["name"] for r in conn.execute(
+                    "SELECT name FROM regions WHERE teacher_id=? ORDER BY sort_order, id", (tid,)
+                ).fetchall()]
+                books = [r["name"] for r in conn.execute(
+                    "SELECT name FROM textbooks WHERE teacher_id=? ORDER BY id", (tid,)
+                ).fetchall()]
+                self.send_json(200, {"ok": True, "regions": regs, "textbooks": books})
+            elif path == "/api/papers":
+                bundles = conn.execute(
+                    "SELECT * FROM paper_bundles WHERE teacher_id=? ORDER BY updated_at DESC, id DESC", (tid,)
+                ).fetchall()
+                out = []
+                for b in bundles:
+                    items = conn.execute(
+                        """SELECT pi.order_no, pi.score, pi.note, q.client_id, q.stem, q.qtype
+                           FROM paper_items pi JOIN questions q ON q.id=pi.question_id
+                           WHERE pi.bundle_id=? ORDER BY pi.order_no, pi.id""",
+                        (b["id"],),
+                    ).fetchall()
+                    out.append({
+                        "id": b["id"], "title": b["title"], "description": b["description"] or "",
+                        "created_at": b["created_at"], "updated_at": b["updated_at"],
+                        "item_count": len(items),
+                        "total_score": round(sum(float(i["score"] or 0) for i in items), 1),
+                        "items": [
+                            {"id": i["client_id"], "stem": i["stem"], "qtype": i["qtype"],
+                             "order_no": i["order_no"], "score": float(i["score"] or 0), "note": i["note"] or ""}
+                            for i in items
+                        ],
+                    })
+                self.send_json(200, {"ok": True, "papers": out})
+            elif path == "/api/students":
+                rows = conn.execute("SELECT * FROM students WHERE teacher_id=? ORDER BY created_at DESC", (tid,)).fetchall()
+                self.send_json(200, {"ok": True, "students": [dict(r) for r in rows]})
+            elif path == "/api/records":
+                q = parse_qs(parsed.query)
+                student_id = int(q.get("student_id", [0])[0] or 0)
+                if student_id:
+                    rows = conn.execute(
+                        """SELECT r.*, s.name AS student_name FROM open_records r
+                           JOIN students s ON s.id=r.student_id
+                           WHERE r.teacher_id=? AND r.student_id=? ORDER BY r.updated_at DESC""",
+                        (tid, student_id),
+                    ).fetchall()
+                else:
+                    rows = conn.execute(
+                        """SELECT r.*, s.name AS student_name FROM open_records r
+                           JOIN students s ON s.id=r.student_id
+                           WHERE r.teacher_id=? ORDER BY r.updated_at DESC""",
+                        (tid,),
+                    ).fetchall()
+                self.send_json(200, {"ok": True, "records": [record_to_dict(r, r["student_name"]) for r in rows]})
+            elif path == "/api/materials":
+                rows = conn.execute("SELECT * FROM materials WHERE teacher_id=? ORDER BY created_at DESC", (tid,)).fetchall()
+                self.send_json(200, {"ok": True, "materials": [material_to_dict(r) for r in rows],
+                                     "tools": {k: bool(v) for k, v in doc_tools.TOOLS.items()}})
+            elif path == "/api/preview":
+                mid = int(parse_qs(parsed.query).get("id", [0])[0] or 0)
+                row = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id=?", (tid, mid)).fetchone()
+                if not row:
+                    self.send_error_json(404, "资料不存在")
+                    return
+                fp = os.path.join(UPLOAD_DIR, row["stored_name"])
+                info = doc_tools.preview_file(fp, row["name"])
+                info["ok"] = True
+                info["url"] = "/files/" + row["stored_name"]
+                info["name"] = row["name"]
+                self.send_json(200, info)
+            elif path == "/api/ocr/history":
+                rows = conn.execute("SELECT * FROM ocr_records WHERE teacher_id=? ORDER BY created_at DESC, id DESC LIMIT 100", (tid,)).fetchall()
+                self.send_json(200, {"ok": True, "records": [
+                    {"id": r["id"], "title": r["title"], "text": r["text"],
+                     "engine": r["engine"], "created_at": r["created_at"]} for r in rows
+                ]})
+            elif path == "/api/kp":
+                rows = conn.execute(
+                    """SELECT k.*, COUNT(qk.question_id) AS question_count
+                       FROM knowledge_points k LEFT JOIN question_kp qk ON qk.kp_id=k.id
+                       WHERE k.teacher_id=? GROUP BY k.id ORDER BY k.sort_order, k.id""",
+                    (tid,),
+                ).fetchall()
+                points = [{
+                    "id": r["id"], "name": r["name"], "parent_id": r["parent_id"],
+                    "category": r["category"], "sort_order": r["sort_order"],
+                    "question_count": r["question_count"], "created_at": r["created_at"],
+                } for r in rows]
+                binds = conn.execute(
+                    """SELECT q.client_id, k.name FROM question_kp qk
+                       JOIN questions q ON q.id=qk.question_id
+                       JOIN knowledge_points k ON k.id=qk.kp_id
+                       WHERE qk.teacher_id=? ORDER BY q.client_id, k.id""",
+                    (tid,),
+                ).fetchall()
+                mapping = {}
+                for b in binds:
+                    mapping.setdefault(b["client_id"], []).append(b["name"])
+                self.send_json(200, {"ok": True, "points": points, "bindings": mapping})
+            elif path == "/api/materials/zip":
+                q = parse_qs(parsed.query)
+                ids = [int(x) for x in str(q.get("ids", [""])[0]).split(",") if x.strip().isdigit()]
+                if ids:
+                    marks = ",".join(["?"] * len(ids))
+                    rows = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id IN (%s) ORDER BY id" % marks, [tid] + ids).fetchall()
+                else:
+                    rows = conn.execute("SELECT * FROM materials WHERE teacher_id=? ORDER BY id", (tid,)).fetchall()
+                    grade = str(q.get("grade", [""])[0]).strip()
+                    category = str(q.get("category", [""])[0]).strip()
+                    student = str(q.get("student", [""])[0]).strip()
+                    status = str(q.get("status", [""])[0]).strip()
+                    if grade:
+                        rows = [r for r in rows if grade in (r["grade"] or "")]
+                    if category:
+                        rows = [r for r in rows if r["category"] == category]
+                    if student:
+                        rows = [r for r in rows if student in (r["student_name"] or "")]
+                    if status:
+                        rows = [r for r in rows if r["homework_status"] == status]
+                if not rows:
+                    self.send_error_json(404, "没有可打包的资料")
+                    return
+                buf = io.BytesIO()
+                used = set()
+                with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+                    for r in rows:
+                        fp = os.path.join(UPLOAD_DIR, r["stored_name"])
+                        if not os.path.isfile(fp):
+                            continue
+                        arc = r["name"]
+                        if r["student_name"]:
+                            arc = "%s_%s" % (r["student_name"], arc)
+                        base, ext = os.path.splitext(arc)
+                        n = 1
+                        while arc in used:
+                            arc = "%s(%d)%s" % (base, n, ext)
+                            n += 1
+                        used.add(arc)
+                        zf.write(fp, arcname=arc)
+                self.send_binary(buf.getvalue(), "application/zip", "教学资料打包-%s.zip" % now()[:10])
+            elif path == "/api/ai/config":
+                row = conn.execute("SELECT * FROM ai_settings WHERE id=1").fetchone()
+                cfg = {
+                    "ok": True,
+                    "base_url": row["base_url"] if row else "",
+                    "model": row["model"] if row else "",
+                    "has_key": bool(row and row["api_key"]),
+                    "updated_at": row["updated_at"] if row else "",
+                }
+                self.send_json(200, cfg)
+            elif path == "/api/accounts":
+                if not teacher["is_admin"]:
+                    self.send_error_json(403, "仅管理员可查看账号")
+                    return
+                rows = conn.execute("SELECT * FROM teachers ORDER BY id").fetchall()
+                self.send_json(200, {"ok": True, "accounts": [account_to_dict(r) for r in rows]})
+            else:
+                self.send_error_json(404, "接口不存在")
+        except Exception as e:
+            self.send_error_json(500, "读取失败：%s" % e)
+        finally:
+            conn.close()
+
+    def do_POST(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        conn = db()
+        try:
+            data = self.read_json()
+            if path == "/api/register":
+                self.send_error_json(403, "注册已关闭，请联系管理员开通账号")
+                return
+            if path == "/api/login":
+                if AUTO_ADMIN:
+                    teacher = self.current_teacher(conn)
+                    self.send_json(200, {"ok": True, "user": public_teacher(teacher), "auto_admin": True})
+                    return
+                username = str(data.get("username") or "").strip().lower()
+                password = str(data.get("password") or "")
+                teacher = conn.execute("SELECT * FROM teachers WHERE username=?", (username,)).fetchone()
+                if not teacher or not hmac.compare_digest(hash_password(password, teacher["salt"]), teacher["password_hash"]):
+                    self.send_error_json(401, "账号或密码不正确")
+                    return
+                conn.execute("UPDATE teachers SET last_login_at=?, login_count=login_count+1 WHERE id=?", (now(), teacher["id"]))
+                token = self.new_session(conn, teacher["id"])
+                conn.commit()
+                teacher = conn.execute("SELECT * FROM teachers WHERE id=?", (teacher["id"],)).fetchone()
+                self.send_json(200, {"ok": True, "user": public_teacher(teacher)}, self.set_session_cookie(token))
+                return
+            if path == "/api/logout":
+                if AUTO_ADMIN:
+                    self.send_json(200, {"ok": True, "auto_admin": True})
+                    return
+                token = self.cookie_token()
+                if token:
+                    conn.execute("DELETE FROM sessions WHERE token=?", (token,))
+                    conn.commit()
+                self.send_json(200, {"ok": True}, {"Set-Cookie": "session_token=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0"})
+                return
+            teacher = self.require_teacher(conn)
+            if not teacher:
+                return
+            tid = teacher["id"]
+
+            if path == "/api/profile":
+                fields = ["display_name", "subject", "note"]
+                updates = []
+                values = []
+                for f in fields:
+                    if f in data:
+                        updates.append("%s=?" % f)
+                        values.append(str(data.get(f) or ""))
+                if updates:
+                    values.append(tid)
+                    conn.execute("UPDATE teachers SET %s WHERE id=?" % ",".join(updates), values)
+                    conn.commit()
+                row = conn.execute("SELECT * FROM teachers WHERE id=?", (tid,)).fetchone()
+                self.send_json(200, {"ok": True, "user": public_teacher(row)})
+                return
+
+            if path == "/api/accounts":
+                if not teacher["is_admin"]:
+                    self.send_error_json(403, "仅管理员可管理账号")
+                    return
+                username = str(data.get("username") or "").strip().lower()
+                password = str(data.get("password") or "")
+                display_name = str(data.get("display_name") or "").strip() or username
+                if len(username) < 3 or len(username) > 32:
+                    self.send_error_json(400, "账号需 3–32 个字符")
+                    return
+                if len(password) < 6:
+                    self.send_error_json(400, "密码至少 6 位")
+                    return
+                if conn.execute("SELECT 1 FROM teachers WHERE username=?", (username,)).fetchone():
+                    self.send_error_json(409, "该账号已存在")
+                    return
+                salt = secrets.token_hex(16)
+                conn.execute(
+                    """INSERT INTO teachers(username,password_hash,salt,display_name,school,subject,note,is_admin,created_at,last_login_at,login_count)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (username, hash_password(password, salt), salt, display_name, "", "英语", "", 0, now(), "", 0),
+                )
+                conn.commit()
+                rows = conn.execute("SELECT * FROM teachers ORDER BY id").fetchall()
+                self.send_json(200, {"ok": True, "accounts": [account_to_dict(r) for r in rows]})
+                return
+
+            if path == "/api/active-student":
+                sid = int(data.get("student_id") or 0)
+                if sid:
+                    owner = conn.execute("SELECT id FROM students WHERE id=? AND teacher_id=?", (sid, tid)).fetchone()
+                    if not owner:
+                        self.send_error_json(403, "该学生不属于当前教师")
+                        return
+                conn.execute("UPDATE teachers SET last_active_student_id=? WHERE id=?", (sid, tid))
+                conn.commit()
+                self.send_json(200, {"ok": True, "student_id": sid})
+                return
+
+            if path == "/api/students":
+                name = str(data.get("name") or "").strip()
+                if not name:
+                    self.send_error_json(400, "学生姓名不能为空")
+                    return
+                sid = data.get("id")
+                if sid:
+                    conn.execute(
+                        "UPDATE students SET name=?,grade=?,class_name=?,note=?,updated_at=? WHERE id=? AND teacher_id=?",
+                        (name, str(data.get("grade") or ""), str(data.get("class_name") or ""),
+                         str(data.get("note") or ""), now(), int(sid), tid),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO students(teacher_id,name,grade,class_name,note,created_at,updated_at) VALUES(?,?,?,?,?,?,?)",
+                        (tid, name, str(data.get("grade") or ""), str(data.get("class_name") or ""),
+                         str(data.get("note") or ""), now(), now()),
+                    )
+                conn.commit()
+                rows = conn.execute("SELECT * FROM students WHERE teacher_id=? ORDER BY created_at DESC", (tid,)).fetchall()
+                self.send_json(200, {"ok": True, "students": [dict(r) for r in rows]})
+                return
+
+            if path == "/api/upload":
+                name = os.path.basename(str(data.get("name") or "upload.bin"))
+                ext = doc_tools.ext_of(name)
+                if ext not in doc_tools.ALLOWED_EXTS:
+                    self.send_error_json(400, "不支持的文件类型：" + (ext or "无扩展名"))
+                    return
+                payload = str(data.get("data") or "")
+                if "," in payload[:120]:
+                    payload = payload.split(",", 1)[1]
+                try:
+                    raw = base64.b64decode(payload, validate=False)
+                except Exception:
+                    self.send_error_json(400, "文件内容无法解析")
+                    return
+                if len(raw) > 80 * 1024 * 1024:
+                    self.send_error_json(400, "单个文件不能超过 80MB")
+                    return
+                stored = secrets.token_hex(16) + ext
+                with open(os.path.join(UPLOAD_DIR, stored), "wb") as f:
+                    f.write(raw)
+                mime = str(data.get("mime") or mimetypes.guess_type(name)[0] or "")
+                kind = str(data.get("kind") or "") or doc_tools.kind_of(name, mime)
+                conn.execute(
+                    """INSERT INTO materials(teacher_id,name,stored_name,mime,size,grade,category,note,kind,
+                       student_name,homework_status,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (tid, name, stored, mime, len(raw), str(data.get("grade") or ""),
+                     str(data.get("category") or ""), str(data.get("note") or ""), kind,
+                     str(data.get("student_name") or ""), str(data.get("homework_status") or ""),
+                     now(), now()),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM materials WHERE stored_name=?", (stored,)).fetchone()
+                self.send_json(200, {"ok": True, "material": material_to_dict(row)})
+                return
+
+            if path == "/api/materials/update":
+                mid = int(data.get("id") or 0)
+                row = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id=?", (tid, mid)).fetchone()
+                if not row:
+                    self.send_error_json(404, "资料不存在")
+                    return
+                fields = ["name", "grade", "category", "note", "kind", "student_name", "homework_status", "score", "feedback", "graded_at"]
+                sets, vals = [], []
+                for f in fields:
+                    if f in data:
+                        v = os.path.basename(str(data.get(f) or "")) if f == "name" else str(data.get(f) or "")
+                        sets.append("%s=?" % f)
+                        vals.append(v)
+                if sets:
+                    sets.append("updated_at=?")
+                    vals.append(now())
+                    vals.extend([tid, mid])
+                    conn.execute("UPDATE materials SET %s WHERE teacher_id=? AND id=?" % ",".join(sets), vals)
+                    conn.commit()
+                row = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id=?", (tid, mid)).fetchone()
+                self.send_json(200, {"ok": True, "material": material_to_dict(row)})
+                return
+
+            if path == "/api/materials/grade":
+                mid = int(data.get("id") or 0)
+                row = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id=?", (tid, mid)).fetchone()
+                if not row:
+                    self.send_error_json(404, "资料不存在")
+                    return
+                status = str(data.get("homework_status") or "已批改")
+                score = str(data.get("score") or "").strip()
+                feedback = str(data.get("feedback") or "").strip()
+                conn.execute(
+                    "UPDATE materials SET homework_status=?, score=?, feedback=?, graded_at=?, updated_at=? WHERE teacher_id=? AND id=?",
+                    (status, score, feedback, now(), now(), tid, mid),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id=?", (tid, mid)).fetchone()
+                self.send_json(200, {"ok": True, "material": material_to_dict(row)})
+                return
+
+            if path == "/api/materials/batch-delete":
+                ids = data.get("ids") or []
+                if not isinstance(ids, list) or not ids:
+                    self.send_error_json(400, "请先选择要删除的资料")
+                    return
+                ids = [int(x) for x in ids if str(x).isdigit()]
+                if not ids:
+                    self.send_error_json(400, "没有有效的资料 ID")
+                    return
+                marks = ",".join(["?"] * len(ids))
+                rows = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id IN (%s)" % marks, [tid] + ids).fetchall()
+                for r in rows:
+                    fp = os.path.join(UPLOAD_DIR, r["stored_name"])
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+                conn.execute("DELETE FROM materials WHERE teacher_id=? AND id IN (%s)" % marks, [tid] + ids)
+                conn.commit()
+                self.send_json(200, {"ok": True, "deleted": len(rows)})
+                return
+
+            if path == "/api/papers":
+                title = str(data.get("title") or "").strip()[:255]
+                if not title:
+                    self.send_error_json(400, "请填写试卷标题")
+                    return
+                items = data.get("items") if isinstance(data.get("items"), list) else []
+                description = str(data.get("description") or "")[:2000]
+                filters_json = json.dumps(data.get("filters") or {}, ensure_ascii=False)
+                stamp2 = now()
+                bundle_id = int(data.get("id") or 0)
+                if bundle_id:
+                    row = conn.execute(
+                        "SELECT id FROM paper_bundles WHERE id=? AND teacher_id=?", (bundle_id, tid)
+                    ).fetchone()
+                    if not row:
+                        self.send_error_json(404, "试卷方案不存在")
+                        return
+                    conn.execute(
+                        "UPDATE paper_bundles SET title=?,description=?,filters_json=?,updated_at=? WHERE id=?",
+                        (title, description, filters_json, stamp2, bundle_id),
+                    )
+                    conn.execute("DELETE FROM paper_items WHERE bundle_id=?", (bundle_id,))
+                else:
+                    conn.execute(
+                        "INSERT INTO paper_bundles(teacher_id,title,description,filters_json,settings_json,created_at,updated_at)"
+                        " VALUES(?,?,?,?,?,?,?)",
+                        (tid, title, description, filters_json, "{}", stamp2, stamp2),
+                    )
+                    row = conn.execute(
+                        "SELECT id FROM paper_bundles WHERE teacher_id=? ORDER BY id DESC LIMIT 1", (tid,)
+                    ).fetchone()
+                    bundle_id = row["id"] if row else 0
+                saved = 0
+                for idx, it in enumerate(items):
+                    if not isinstance(it, dict):
+                        continue
+                    client_id = str(it.get("id") or "").strip()
+                    if not client_id:
+                        continue
+                    qrow = conn.execute(
+                        "SELECT id FROM questions WHERE teacher_id=? AND client_id=?", (tid, client_id)
+                    ).fetchone()
+                    if not qrow:
+                        continue
+                    conn.execute(
+                        "INSERT INTO paper_items(teacher_id,bundle_id,question_id,order_no,score,note) VALUES(?,?,?,?,?,?)",
+                        (tid, bundle_id, qrow["id"], int(it.get("order_no") or idx),
+                         float(it.get("score") or 0), str(it.get("note") or "")[:255]),
+                    )
+                    saved += 1
+                conn.commit()
+                self.send_json(200, {"ok": True, "id": bundle_id, "saved": saved})
+                return
+
+            if path == "/api/ocr/history":
+                text = str(data.get("text") or "").strip()
+                if not text:
+                    self.send_error_json(400, "识别内容为空")
+                    return
+                title = str(data.get("title") or "图片识别").strip()[:500]
+                engine = str(data.get("engine") or "tesseract")
+                conn.execute(
+                    "INSERT INTO ocr_records(teacher_id,title,text,engine,created_at) VALUES(?,?,?,?,?)",
+                    (tid, title, text[:400000], engine, now()),
+                )
+                conn.commit()
+                self.send_json(200, {"ok": True})
+                return
+
+            if path == "/api/kp":
+                action = str(data.get("action") or "add")
+                if action == "add":
+                    names = data.get("names")
+                    if not isinstance(names, list):
+                        names = [str(data.get("name") or "")]
+                    parent_id = int(data.get("parent_id") or 0)
+                    category = str(data.get("category") or "").strip()[:60]
+                    sort_order = int(data.get("sort_order") or 0)
+                    created = []
+                    for raw in names:
+                        name = str(raw or "").strip()[:120]
+                        if not name:
+                            continue
+                        exists = conn.execute("SELECT id FROM knowledge_points WHERE teacher_id=? AND name=?", (tid, name)).fetchone()
+                        if exists:
+                            continue
+                        conn.execute(
+                            "INSERT INTO knowledge_points(teacher_id,name,parent_id,category,sort_order,created_at) VALUES(?,?,?,?,?,?)",
+                            (tid, name, parent_id, category, sort_order, now()),
+                        )
+                        created.append(name)
+                    conn.commit()
+                    self.send_json(200, {"ok": True, "created": created})
+                    return
+                if action == "update":
+                    kid = int(data.get("id") or 0)
+                    row = conn.execute("SELECT * FROM knowledge_points WHERE teacher_id=? AND id=?", (tid, kid)).fetchone()
+                    if not row:
+                        self.send_error_json(404, "知识点不存在")
+                        return
+                    name = str(data.get("name") or row["name"]).strip()[:120]
+                    if not name:
+                        self.send_error_json(400, "知识点名称不能为空")
+                        return
+                    parent_id = int(data.get("parent_id", row["parent_id"]) or 0)
+                    if parent_id == kid:
+                        self.send_error_json(400, "上级不能是自身")
+                        return
+                    category = str(data.get("category", row["category"]) or "").strip()[:60]
+                    sort_order = int(data.get("sort_order", row["sort_order"]) or 0)
+                    dup = conn.execute("SELECT id FROM knowledge_points WHERE teacher_id=? AND name=? AND id<>?", (tid, name, kid)).fetchone()
+                    if dup:
+                        self.send_error_json(409, "已存在同名知识点")
+                        return
+                    old_name = row["name"]
+                    conn.execute(
+                        "UPDATE knowledge_points SET name=?,parent_id=?,category=?,sort_order=? WHERE id=? AND teacher_id=?",
+                        (name, parent_id, category, sort_order, kid, tid),
+                    )
+                    qids = [r[0] for r in conn.execute("SELECT question_id FROM question_kp WHERE kp_id=? AND teacher_id=?", (kid, tid)).fetchall()]
+                    if old_name != name and qids:
+                        refresh_tags_from_kp(conn, tid, qids)
+                    conn.commit()
+                    self.send_json(200, {"ok": True, "name": name})
+                    return
+                if action in ("bind", "batch-bind"):
+                    cids = data.get("question_ids") if action == "batch-bind" else [data.get("question_id")]
+                    if not isinstance(cids, list):
+                        cids = [cids]
+                    cids = [str(c or "").strip() for c in cids if str(c or "").strip()]
+                    kp_names = data.get("kp_names") if isinstance(data.get("kp_names"), list) else []
+                    kp_names = [str(k or "").strip()[:120] for k in kp_names if str(k or "").strip()]
+                    mode = str(data.get("mode") or "add")
+                    if not cids:
+                        self.send_error_json(400, "请先选择题目")
+                        return
+                    if not kp_names and mode == "replace":
+                        self.send_error_json(400, "替换为模式需要至少选择一个知识点")
+                        return
+                    count = 0
+                    for cid in cids:
+                        q = conn.execute("SELECT id, tags_json FROM questions WHERE teacher_id=? AND client_id=?", (tid, cid)).fetchone()
+                        if not q:
+                            continue
+                        try:
+                            existing = json.loads(q["tags_json"] or "[]")
+                        except Exception:
+                            existing = []
+                        if not isinstance(existing, list):
+                            existing = []
+                        tags = list(dict.fromkeys(existing + kp_names)) if mode == "add" else list(dict.fromkeys(kp_names))
+                        sync_question_kps(conn, tid, q["id"], tags)
+                        count += 1
+                    conn.commit()
+                    self.send_json(200, {"ok": True, "bound": count})
+                    return
+                self.send_error_json(400, "未知操作")
+                return
+
+            if path == "/api/ocr":
+                engine = str(data.get("engine") or "tesseract")
+                if engine not in ("tesseract", "vision"):
+                    engine = "tesseract"
+                mid = int(data.get("id") or 0)
+                if mid:
+                    row = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id=?", (tid, mid)).fetchone()
+                    if not row:
+                        self.send_error_json(404, "资料不存在")
+                        return
+                    fp = os.path.join(UPLOAD_DIR, row["stored_name"])
+                    ext = doc_tools.ext_of(row["name"])
+                    if ext == ".pdf":
+                        text, err = doc_tools.ocr_pdf_file(fp, APP_DIR, engine)
+                    elif ext in doc_tools.IMAGE_EXTS:
+                        with open(fp, "rb") as f:
+                            text, err = doc_tools.ocr_image_bytes(f.read(), ext, APP_DIR, engine)
+                    else:
+                        self.send_error_json(400, "仅支持图片或 PDF 识别")
+                        return
+                else:
+                    payload = str(data.get("data") or "")
+                    name = os.path.basename(str(data.get("name") or "image.png"))
+                    ext = doc_tools.ext_of(name)
+                    if "," in payload[:120]:
+                        payload = payload.split(",", 1)[1]
+                    try:
+                        raw = base64.b64decode(payload, validate=False)
+                    except Exception:
+                        self.send_error_json(400, "图片内容无法解析")
+                        return
+                    if len(raw) > 40 * 1024 * 1024:
+                        self.send_error_json(400, "单个文件不能超过 40MB")
+                        return
+                    if ext == ".pdf":
+                        tmpdir = tempfile.mkdtemp(prefix="ocrpdfup_", dir=doc_tools._ocr_tmp_dir(APP_DIR))
+                        try:
+                            fp = os.path.join(tmpdir, "doc.pdf")
+                            with open(fp, "wb") as f:
+                                f.write(raw)
+                            text, err = doc_tools.ocr_pdf_file(fp, APP_DIR, engine)
+                        finally:
+                            shutil.rmtree(tmpdir, ignore_errors=True)
+                    elif ext in doc_tools.IMAGE_EXTS or not ext:
+                        text, err = doc_tools.ocr_image_bytes(raw, ext or ".png", APP_DIR, engine)
+                    else:
+                        self.send_error_json(400, "仅支持图片或 PDF 识别")
+                        return
+                if err:
+                    self.send_error_json(400, err)
+                    return
+                self.send_json(200, {"ok": True, "text": text, "engine": engine})
+                return
+
+            if path == "/api/ai/config":
+                base_url = str(data.get("base_url") or "").strip()
+                api_key = str(data.get("api_key") or "").strip()
+                model = str(data.get("model") or "").strip()
+                existing = conn.execute("SELECT * FROM ai_settings WHERE id=1").fetchone()
+                key = api_key if api_key else (existing["api_key"] if existing else "")
+                conn.execute(
+                    """INSERT INTO ai_settings(id,base_url,api_key,model,updated_at) VALUES(1,?,?,?,?)
+                       ON CONFLICT(id) DO UPDATE SET base_url=excluded.base_url, api_key=excluded.api_key,
+                       model=excluded.model, updated_at=excluded.updated_at""",
+                    (base_url, key, model, now()),
+                )
+                conn.commit()
+                self.send_json(200, {"ok": True, "base_url": base_url, "model": model,
+                                     "has_key": bool(key), "updated_at": now()})
+                return
+
+            if path == "/api/ai/process":
+                row = conn.execute("SELECT * FROM ai_settings WHERE id=1").fetchone()
+                cfg = {"base_url": row["base_url"], "api_key": row["api_key"], "model": row["model"]} if row else {}
+                action = str(data.get("action") or "summarize")
+                text = str(data.get("text") or "").strip()
+                if not text:
+                    self.send_error_json(400, "没有可处理的文字内容")
+                    return
+                if len(text) > 60000:
+                    text = text[:60000]
+                presets = {
+                    "summarize": ("你是资深中小学教师助手，请用简洁清晰的中文总结这份教学资料的要点，分条列出。", "请总结以下内容：\n\n%s" % text),
+                    "extract_points": ("你是英语教研助手，请从材料中提炼知识点、重难点与易错点，用中文分条输出。", "请提炼知识点：\n\n%s" % text),
+                    "to_questions": ("你是命题老师，请把下面的材料改写成练习题。每题严格按「题干：…\\nA. …\\nB. …\\n…\\n答案：…\\n解析：…\\n知识点：…」格式输出，题与题之间空一行；不要输出额外说明。", "请根据以下材料出题：\n\n%s" % text),
+                    "translate": ("你是中英双语教师，请准确翻译下列内容，保留原有排版与题号。", "请翻译：\n\n%s" % text),
+                    "polish": ("你是文字校对助手，请修正错别字、标点与排版，保留原意，直接输出整理后的文本。", "请整理：\n\n%s" % text),
+                }
+                if action == "custom":
+                    instruction = str(data.get("prompt") or "").strip()
+                    if not instruction:
+                        self.send_error_json(400, "请填写处理要求")
+                        return
+                    system, user = "你是教师教学助手，请按要求完成任务，直接输出结果。", "%s\n\n材料：\n%s" % (instruction, text)
+                elif action in presets:
+                    system, user = presets[action]
+                else:
+                    self.send_error_json(400, "未知的处理方式")
+                    return
+                try:
+                    result = doc_tools.ai_chat(cfg, system, user)
+                except ValueError as e:
+                    self.send_error_json(400, str(e))
+                    return
+                self.send_json(200, {"ok": True, "result": result, "action": action})
+                return
+
+            if path == "/api/questions/sync":
+                items = data.get("questions")
+                if not isinstance(items, list):
+                    self.send_error_json(400, "题目列表格式不正确")
+                    return
+                delete_missing = bool(data.get("delete_missing"))
+                stamp = now()
+                kept = []
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    client_id = str(item.get("id") or "").strip()
+                    stem = str(item.get("stem") or "").strip()
+                    if not client_id or not stem:
+                        continue
+                    kept.append(client_id)
+                    qtype = str(item.get("qtype") or "选择题")
+                    opts = item.get("options") if isinstance(item.get("options"), list) else []
+                    tags = item.get("tags") if isinstance(item.get("tags"), list) else []
+                    row = conn.execute(
+                        "SELECT id FROM questions WHERE teacher_id=? AND client_id=?", (tid, client_id)
+                    ).fetchone()
+                    values = (
+                        str(item.get("stage") or ""), str(item.get("grade") or ""),
+                        str(item.get("difficulty") or "基础"), qtype,
+                        str(item.get("category") or category_of(qtype)), stem, stem_hash(stem),
+                        json.dumps(opts, ensure_ascii=False), str(item.get("answer") or ""),
+                        str(item.get("analysis") or ""), json.dumps(tags, ensure_ascii=False),
+                        str(item.get("level") or ""), str(item.get("image") or ""),
+                        str(item.get("audio") or ""),
+                        json.dumps(item.get("files") if isinstance(item.get("files"), list) else [], ensure_ascii=False),
+                        str(item.get("source") or "manual"), stamp,
+                    )
+                    if row:
+                        conn.execute(
+                            """UPDATE questions SET stage=?,grade=?,difficulty=?,qtype=?,category=?,stem=?,stem_hash=?,
+                               options_json=?,answer=?,analysis=?,tags_json=?,level=?,image=?,audio=?,files_json=?,source=?,updated_at=?
+                               WHERE id=?""", values + (row["id"],),
+                        )
+                    else:
+                        conn.execute(
+                            """INSERT INTO questions(teacher_id,client_id,stage,grade,difficulty,qtype,category,stem,stem_hash,
+                               options_json,answer,analysis,tags_json,level,image,audio,files_json,source,created_at,updated_at)
+                               VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                            (tid, client_id) + values[:-1] + (stamp, stamp),
+                        )
+                if delete_missing:
+                    if kept:
+                        marks = ",".join("?" for _ in kept)
+                        conn.execute(
+                            "DELETE FROM questions WHERE teacher_id=? AND client_id NOT IN (%s)" % marks,
+                            (tid,) + tuple(kept),
+                        )
+                    else:
+                        conn.execute("DELETE FROM questions WHERE teacher_id=?", (tid,))
+                # 维护多年级 / 地区 / 教材关联（按 client_id 回查主键）
+                for item in items:
+                    if not isinstance(item, dict):
+                        continue
+                    client_id = str(item.get("id") or "").strip()
+                    if not client_id:
+                        continue
+                    qrow = conn.execute(
+                        "SELECT id, stage, grade FROM questions WHERE teacher_id=? AND client_id=?", (tid, client_id)
+                    ).fetchone()
+                    if not qrow:
+                        continue
+                    qid = qrow["id"]
+                    grades = item.get("grades")
+                    if isinstance(grades, list) and [g for g in grades if g]:
+                        codes = []
+                        for g in grades:
+                            if isinstance(g, str):
+                                codes.append(g)
+                            elif isinstance(g, dict):
+                                codes.append(str(g.get("code") or ""))
+                        set_question_grades(conn, tid, qid, codes)
+                    else:
+                        st, gn = parse_grade_string(item.get("grade") or qrow["grade"])
+                        code = grade_code_of(st, gn)
+                        if code:
+                            set_question_grades(conn, tid, qid, [code])
+                        else:
+                            set_question_grades(conn, tid, qid, [])
+                    regions = item.get("regions")
+                    set_question_regions(conn, tid, qid, regions if isinstance(regions, list) else [])
+                    tb = item.get("textbook")
+                    if isinstance(tb, dict) and str(tb.get("name") or "").strip():
+                        set_question_units(
+                            conn, tid, qid, tb.get("name"), qrow["stage"],
+                            tb.get("unit_no"), tb.get("unit_name"), tb.get("page_no"),
+                        )
+                    elif isinstance(tb, str) and tb.strip():
+                        set_question_units(conn, tid, qid, tb, qrow["stage"], "", "", "")
+                    else:
+                        conn.execute("DELETE FROM question_units WHERE question_id=?", (qid,))
+                sync_kp_from_questions(conn, tid)
+                conn.commit()
+                self.send_json(200, {"ok": True, "saved": len(kept)})
+                return
+
+            if path == "/api/questions/clear":
+                conn.execute("DELETE FROM questions WHERE teacher_id=?", (tid,))
+                conn.commit()
+                self.send_json(200, {"ok": True})
+                return
+
+            if path == "/api/records":
+                student_id = int(data.get("student_id") or 0)
+                if not student_id:
+                    self.send_error_json(400, "请先选择学生")
+                    return
+                owner = conn.execute("SELECT id FROM students WHERE id=? AND teacher_id=?", (student_id, tid)).fetchone()
+                if not owner:
+                    self.send_error_json(403, "该学生不属于当前教师")
+                    return
+                title = str(data.get("title") or "课堂练习")
+                stamp = now()
+                cur = conn.execute(
+                    """INSERT INTO open_records(teacher_id,student_id,title,filter_json,question_ids_json,
+                       wrong_ids_json,score,total,status,opened_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?,?,?,?)""",
+                    (tid, student_id, title,
+                     json.dumps(data.get("filter") or {}, ensure_ascii=False),
+                     json.dumps(data.get("question_ids") or [], ensure_ascii=False),
+                     json.dumps(data.get("wrong_ids") or [], ensure_ascii=False),
+                     int(data.get("score") or 0), int(data.get("total") or 0),
+                     str(data.get("status") or "未判分"), stamp, stamp),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM open_records WHERE id=?", (cur.lastrowid,)).fetchone()
+                self.send_json(200, {"ok": True, "record": record_to_dict(row)})
+                return
+
+            if path == "/api/records/update":
+                rid = int(data.get("id") or 0)
+                row = conn.execute("SELECT * FROM open_records WHERE id=? AND teacher_id=?", (rid, tid)).fetchone()
+                if not row:
+                    self.send_error_json(404, "记录不存在")
+                    return
+                updates = []
+                values = []
+                for key, col in (("wrong_ids", "wrong_ids_json"), ("filter", "filter_json")):
+                    if key in data:
+                        updates.append("%s=?" % col)
+                        values.append(json.dumps(data.get(key), ensure_ascii=False))
+                for key, col in (("score", "score"), ("total", "total"), ("status", "status")):
+                    if key in data:
+                        updates.append("%s=?" % col)
+                        values.append(data.get(key) if key == "status" else int(data.get(key) or 0))
+                updates.append("updated_at=?")
+                values.append(now())
+                values.extend([rid, tid])
+                conn.execute("UPDATE open_records SET %s WHERE id=? AND teacher_id=?" % ",".join(updates), values)
+                conn.commit()
+                self.send_json(200, {"ok": True})
+                return
+
+            self.send_error_json(404, "接口不存在")
+        except ValueError as e:
+            self.send_error_json(400, str(e))
+        except Exception as e:
+            self.send_error_json(500, "保存失败：%s" % e)
+        finally:
+            conn.close()
+
+    def do_DELETE(self):
+        parsed = urlparse(self.path)
+        path = parsed.path
+        conn = db()
+        try:
+            teacher = self.require_teacher(conn)
+            if not teacher:
+                return
+            tid = teacher["id"]
+            q = parse_qs(parsed.query)
+            if path == "/api/papers":
+                bundle_id = int(q.get("id", [0])[0] or 0)
+                row = conn.execute(
+                    "SELECT id FROM paper_bundles WHERE id=? AND teacher_id=?", (bundle_id, tid)
+                ).fetchone()
+                if not row:
+                    self.send_error_json(404, "试卷方案不存在")
+                    return
+                conn.execute("DELETE FROM paper_bundles WHERE id=?", (bundle_id,))
+                conn.commit()
+                self.send_json(200, {"ok": True})
+                return
+            if path == "/api/accounts":
+                if not teacher["is_admin"]:
+                    self.send_error_json(403, "仅管理员可管理账号")
+                    return
+                target_id = int(q.get("id", [0])[0] or 0)
+                row = conn.execute("SELECT * FROM teachers WHERE id=?", (target_id,)).fetchone()
+                if not row:
+                    self.send_error_json(404, "账号不存在")
+                    return
+                if row["is_admin"] or row["username"] == "nancy":
+                    self.send_error_json(400, "管理员账号不可删除")
+                    return
+                for m in conn.execute("SELECT stored_name FROM materials WHERE teacher_id=?", (target_id,)).fetchall():
+                    fp = os.path.join(UPLOAD_DIR, m["stored_name"])
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+                conn.execute("DELETE FROM teachers WHERE id=?", (target_id,))
+                conn.commit()
+                self.send_json(200, {"ok": True})
+            elif path == "/api/questions":
+                client_id = str(q.get("client_id", [""])[0] or "")
+                if not client_id:
+                    self.send_error_json(400, "缺少题目 ID")
+                    return
+                conn.execute("DELETE FROM questions WHERE teacher_id=? AND client_id=?", (tid, client_id))
+                conn.commit()
+                self.send_json(200, {"ok": True})
+            elif path == "/api/students":
+                sid = int(q.get("id", [0])[0] or 0)
+                conn.execute("DELETE FROM students WHERE teacher_id=? AND id=?", (tid, sid))
+                conn.execute("DELETE FROM open_records WHERE teacher_id=? AND student_id=?", (tid, sid))
+                conn.commit()
+                self.send_json(200, {"ok": True})
+            elif path == "/api/records":
+                rid = int(q.get("id", [0])[0] or 0)
+                conn.execute("DELETE FROM open_records WHERE teacher_id=? AND id=?", (tid, rid))
+                conn.commit()
+                self.send_json(200, {"ok": True})
+            elif path == "/api/kp":
+                kid = int(q.get("id", [0])[0] or 0)
+                row = conn.execute("SELECT * FROM knowledge_points WHERE teacher_id=? AND id=?", (tid, kid)).fetchone()
+                if not row:
+                    self.send_error_json(404, "知识点不存在")
+                    return
+                qids = [r[0] for r in conn.execute("SELECT question_id FROM question_kp WHERE kp_id=? AND teacher_id=?", (kid, tid)).fetchall()]
+                conn.execute("DELETE FROM knowledge_points WHERE id=? AND teacher_id=?", (kid, tid))
+                if qids:
+                    refresh_tags_from_kp(conn, tid, qids)
+                conn.commit()
+                self.send_json(200, {"ok": True, "unbound": len(qids)})
+            elif path == "/api/ocr/history":
+                rid = int(q.get("id", [0])[0] or 0)
+                conn.execute("DELETE FROM ocr_records WHERE teacher_id=? AND id=?", (tid, rid))
+                conn.commit()
+                self.send_json(200, {"ok": True})
+            elif path == "/api/materials":
+                mid = int(q.get("id", [0])[0] or 0)
+                row = conn.execute("SELECT stored_name FROM materials WHERE teacher_id=? AND id=?", (tid, mid)).fetchone()
+                if row:
+                    fp = os.path.join(UPLOAD_DIR, row["stored_name"])
+                    if os.path.isfile(fp):
+                        os.remove(fp)
+                    conn.execute("DELETE FROM materials WHERE teacher_id=? AND id=?", (tid, mid))
+                    conn.commit()
+                self.send_json(200, {"ok": True})
+            else:
+                self.send_error_json(404, "接口不存在")
+        except Exception as e:
+            self.send_error_json(500, "删除失败：%s" % e)
+        finally:
+            conn.close()
+
+
+def main():
+    init_db()
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    print("Nancy 老师英语题库已启动：http://%s:%d" % (HOST, PORT))
+    print("数据库：MySQL 容器 %s@%s:%d/%s" % (db_layer.MYSQL_USER, db_layer.MYSQL_HOST, db_layer.MYSQL_PORT, db_layer.MYSQL_DB))
+    print("登录校验：%s" % ("已关闭（默认管理员）" if AUTO_ADMIN else "已开启"))
+    print("按 Ctrl+C 停止服务")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()
