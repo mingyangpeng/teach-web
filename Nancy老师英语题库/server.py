@@ -703,6 +703,7 @@ def material_to_dict(row):
         "feedback": g("feedback"),
         "graded_at": g("graded_at"),
         "updated_at": g("updated_at"),
+        "open_to_students": bool(int(g("open_to_students", 1) or 0)),
         "previewable": doc_tools.ext_of(row["name"]) in doc_tools.PREVIEWABLE_EXTS,
         "ocrable": doc_tools.ext_of(row["name"]) in doc_tools.IMAGE_EXTS or doc_tools.ext_of(row["name"]) == ".pdf",
     }
@@ -942,8 +943,9 @@ class Handler(BaseHTTPRequestHandler):
 
             # ---------- 学生免登录：自主学习播放器（只读 + 写自己的进度） ----------
             if path == "/api/course/list":
+                # 学生端只展示教师开放（open_to_students=1）的资料；papers 不受限
                 mrows = conn.execute(
-                    "SELECT * FROM materials ORDER BY created_at DESC, id DESC"
+                    "SELECT * FROM materials WHERE open_to_students=1 ORDER BY created_at DESC, id DESC"
                 ).fetchall()
                 docs = []
                 for r in mrows:
@@ -1497,6 +1499,29 @@ class Handler(BaseHTTPRequestHandler):
                              "rate": rate_of(s["correct"], s["attempted"])} for n, s in st_stats.items()]
                 students.sort(key=lambda x: (x["rate"], x["name"]))
                 self.send_json(200, {"ok": True, "assignments": assignments, "kps": kps, "students": students})
+            elif path == "/api/course/progress/overview":
+                # 教师端自主学习进度总览：doc→materials.name、paper→paper_bundles.title，
+                # 按 ref_id 分组（同教材内 updated_at 倒序），pos 原样字符串返回
+                rows = conn.execute(
+                    """SELECT cp.kind, cp.ref_id, cp.grade, cp.student_name, cp.pos, cp.updated_at,
+                              CASE WHEN cp.kind='doc' THEN m.name ELSE pb.title END AS title
+                       FROM course_progress cp
+                       LEFT JOIN materials m ON cp.kind='doc' AND m.id=cp.ref_id
+                       LEFT JOIN paper_bundles pb ON cp.kind='paper' AND pb.id=cp.ref_id
+                       WHERE cp.teacher_id=?
+                       ORDER BY cp.ref_id, cp.updated_at DESC, cp.id DESC""",
+                    (tid,),
+                ).fetchall()
+                items = [{
+                    "kind": r["kind"], "ref_id": r["ref_id"], "title": str(r["title"] or ""),
+                    "grade": r["grade"], "student_name": r["student_name"],
+                    "pos": str(r["pos"] or "0"), "updated_at": r["updated_at"],
+                } for r in rows]
+                self.send_json(200, {"ok": True, "items": items, "summary": {
+                    "students": len({r["student_name"] for r in rows}),
+                    "materials": len({(r["kind"], int(r["ref_id"])) for r in rows}),
+                    "records": len(rows),
+                }})
             else:
                 self.send_error_json(404, "接口不存在")
         except Exception as e:
@@ -1906,6 +1931,61 @@ class Handler(BaseHTTPRequestHandler):
                 conn.commit()
                 row = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id=?", (tid, mid)).fetchone()
                 self.send_json(200, {"ok": True, "material": material_to_dict(row)})
+                return
+
+            if path == "/api/materials/open":
+                # 教材开放开关：仅本人资料可切换，open=1 学生端可见
+                mid = int(data.get("id") or 0)
+                try:
+                    open_flag = 1 if int(data.get("open") or 0) == 1 else 0
+                except (TypeError, ValueError):
+                    self.send_error_json(400, "open 参数不合法：需为 0 或 1")
+                    return
+                row = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id=?", (tid, mid)).fetchone()
+                if not row:
+                    self.send_error_json(404, "资料不存在")
+                    return
+                conn.execute(
+                    "UPDATE materials SET open_to_students=?, updated_at=? WHERE teacher_id=? AND id=?",
+                    (open_flag, now(), tid, mid),
+                )
+                conn.commit()
+                row = conn.execute("SELECT * FROM materials WHERE teacher_id=? AND id=?", (tid, mid)).fetchone()
+                self.send_json(200, {"ok": True, "open": int(row["open_to_students"] or 0),
+                                     "material": material_to_dict(row)})
+                return
+
+            if path == "/api/course/progress/clear":
+                # 进度清理：至少一个条件（kind/ref_id/grade/name），全清需显式 all:true
+                conds, vals = [], []
+                kind = str(data.get("kind") or "").strip()
+                if kind:
+                    if kind not in ("doc", "paper"):
+                        self.send_error_json(400, "kind 只能是 doc 或 paper")
+                        return
+                    conds.append("kind=?")
+                    vals.append(kind)
+                ref_id = int(data.get("ref_id") or 0)
+                if ref_id:
+                    conds.append("ref_id=?")
+                    vals.append(ref_id)
+                grade = str(data.get("grade") or "").strip()
+                if grade:
+                    conds.append("grade=?")
+                    vals.append(grade)
+                name = str(data.get("name") or "").strip()
+                if name:
+                    conds.append("student_name=?")
+                    vals.append(name)
+                if not conds and data.get("all") is not True:
+                    self.send_error_json(400, "至少提供一个清理条件（kind/ref_id/grade/name）；确需全删请传 all:true")
+                    return
+                where = (" AND ".join(conds)) if conds else "1=1"
+                cur = conn.execute(
+                    "DELETE FROM course_progress WHERE teacher_id=? AND %s" % where, [tid] + vals
+                )
+                conn.commit()
+                self.send_json(200, {"ok": True, "deleted": int(cur.rowcount or 0)})
                 return
 
             if path == "/api/materials/batch-delete":

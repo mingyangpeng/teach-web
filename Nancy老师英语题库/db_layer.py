@@ -490,6 +490,7 @@ MYSQL_EXTRA_COLUMNS = {
         ("feedback", "TEXT"),
         ("graded_at", "VARCHAR(32) NOT NULL DEFAULT ''"),
         ("updated_at", "VARCHAR(32) NOT NULL DEFAULT ''"),
+        ("open_to_students", "TINYINT(1) NOT NULL DEFAULT 1"),
     ],
     "teachers": [("is_admin", "TINYINT(1) NOT NULL DEFAULT 0")],
     "questions": [("stem_hash", "VARCHAR(64) NOT NULL DEFAULT ''")],

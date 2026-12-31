@@ -339,6 +339,14 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
 .asg-table tr:last-child td{border-bottom:0}
 .chip.asg-open{background:rgba(5,150,105,.08);color:#059669}
 .chip.asg-closed{background:rgba(220,38,38,.08);color:#dc2626}
+/* ===== 自主学习进度看板 + 资料开放开关（新增展示样式） ===== */
+.prog-group td{background:#f8fafc;font-size:13px;padding:8px 10px}
+.prog-bar{display:inline-block;width:90px;height:8px;border-radius:99px;background:#e2e8f0;overflow:hidden;vertical-align:middle;margin-right:6px}
+.prog-bar i{display:block;height:100%;border-radius:99px;background:linear-gradient(90deg,#818cf8,#4f46e5);transition:width .3s ease}
+.prog-txt{font-size:12px;color:var(--mut);vertical-align:middle}
+.material-item.mat-closed{opacity:.55}
+.material-item.mat-closed .material-preview{filter:grayscale(.5)}
+.chip.mat-hidden{background:rgba(220,38,38,.08);color:#dc2626}
 .asg-code-box{text-align:center;padding:20px 12px 8px}
 .asg-code-big{font-size:46px;font-weight:800;letter-spacing:8px;color:var(--pri);font-family:ui-monospace,Menlo,Consolas,monospace;margin-top:10px}
 .asg-link{font-size:13px;color:#374151;word-break:break-all;background:#f1f5f9;border:1px solid var(--line);border-radius:8px;padding:8px 14px;display:inline-block;margin-top:12px}
@@ -857,6 +865,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
       </div>
     </div>
     <div class="stat" id="mStat"></div>
+    <div class="hint noprint" id="mOpenHint" style="margin-top:8px">💡 开放的资料会出现在学生自主学习页（/course）；用每张资料卡片上的「开放中 ✓ / 已收回」按钮控制学生是否可见。</div>
     <div id="materialList" class="q-list"></div>
   </section>
 
@@ -962,6 +971,16 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
       <div class="hint">在「组卷篮」选好题目后点「📤 发布作业」，作业会出现在这里；可查看作答明细、开放/关闭作业或删除。</div>
       <div class="row-actions" style="margin-top:8px"><button id="btnClassReport" class="btn btn-primary btn-sm">📈 班级学情</button><button id="asgRefresh" class="btn btn-light btn-sm">🔄 刷新列表</button></div>
       <div id="asgListWrap" style="margin-top:12px;overflow:auto"></div>
+    </div>
+    <div class="panel noprint" id="progPanel" style="margin-top:16px">
+      <div class="panel-title">📚 自主学习进度</div>
+      <div class="hint">学生在自主学习页（/course）阅读开放教材 / 课件产生的学习进度会汇总在这里，可按学生清除，也可一键清空。</div>
+      <div class="mini-stats" id="progMiniStats" style="margin-top:10px"></div>
+      <div class="row-actions" style="margin-top:10px">
+        <button id="progRefresh" class="btn btn-light btn-sm">🔄 刷新进度</button>
+        <button id="progClearAll" class="btn btn-danger btn-sm">🧹 清空全部进度</button>
+      </div>
+      <div id="progListWrap" style="margin-top:12px;overflow:auto"></div>
     </div>
   </section>
 
@@ -4568,6 +4587,142 @@ if(checkEntry()) bootstrap();
     obs.observe(uMetaEl,{childList:true});
     renderUMeta();
   }
+})();
+
+/* ============ 自主学习进度看板 + 资料开放开关（纯新增，不改动原有函数/逻辑） ============ */
+let progressItems=[], progressSummary={};
+function progIcon(kind){ return String(kind||"")==="paper" ? "📝" : "📄"; }
+function relTime(s){
+  if(!s) return "—";
+  const t=new Date(String(s).replace(" ","T"));
+  const ms=Date.now()-t.getTime();
+  if(isNaN(ms)||ms<0) return esc(String(s).slice(0,16).replace("T"," "));
+  const m=Math.floor(ms/60000);
+  if(m<1) return "刚刚";
+  if(m<60) return m+" 分钟前";
+  const h=Math.floor(m/60); if(h<24) return h+" 小时前";
+  const d=Math.floor(h/24); if(d<30) return d+" 天前";
+  return esc(String(s).slice(0,10));
+}
+async function fetchProgressOverview(){
+  const wrap=$("#progListWrap"); if(!wrap||!currentUser) return;
+  try{
+    const d=await api("/api/course/progress/overview");
+    progressItems=d.items||[]; progressSummary=d.summary||{};
+    renderProgress();
+  }catch(e){
+    progressItems=[]; progressSummary={};
+    $("#progMiniStats").innerHTML="";
+    wrap.innerHTML='<div class="hint">学习进度加载失败：'+esc(e.message)+'（如接口未上线请确认后端服务）</div>';
+  }
+}
+function renderProgress(){
+  const wrap=$("#progListWrap"); if(!wrap) return;
+  const s=progressSummary||{};
+  $("#progMiniStats").innerHTML=`
+    <div class="mini-stat"><div class="ms-label">学生数</div><div class="ms-val"><b>${s.students??0}</b> 人</div></div>
+    <div class="mini-stat"><div class="ms-label">教材数</div><div class="ms-val"><b>${s.materials??0}</b> 份</div></div>
+    <div class="mini-stat"><div class="ms-label">学习记录数</div><div class="ms-val"><b>${s.records??0}</b> 条</div></div>`;
+  if(!progressItems.length){ wrap.innerHTML='<div class="hint">还没有学生的学习记录。在「资料与作业」开放资料后，学生在 /course 自主学习页阅读会自动产生进度。</div>'; return; }
+  const groups=new Map();
+  progressItems.forEach(p=>{
+    const key=String(p.kind||"doc")+"#"+String(p.ref_id??"");
+    if(!groups.has(key)) groups.set(key,{title:p.title,kind:p.kind,grade:p.grade,rows:[]});
+    groups.get(key).rows.push(p);
+  });
+  let html="";
+  groups.forEach(g=>{
+    html+=`<tr class="prog-group"><td colspan="4">${progIcon(g.kind)} <b>${esc(g.title||"未命名教材")}</b>${g.grade?` <span class="chip">${esc(g.grade)}</span>`:""} <span class="hint">（${g.rows.length} 名学生）</span></td></tr>`;
+    html+=g.rows.map(p=>{
+      let progHtml="";
+      const isCourseware=String(p.kind||"")==="paper";
+      if(isCourseware){
+        const n=Number(p.pos);
+        progHtml=`<span class="chip type">${isNaN(n)?("第 "+esc(p.pos)+" 题"):("第 "+(n+1)+" 题")}</span>`;
+      }else{
+        const v=parseFloat(p.pos); const pct=isNaN(v)?0:Math.max(0,Math.min(100,Math.round(v)));
+        progHtml=`<span class="prog-bar"><i style="width:${pct}%"></i></span><span class="prog-txt">读到 ${pct}%</span>`;
+      }
+      return `<tr data-pname="${esc(p.student_name||"")}" data-pref="${esc(String(p.ref_id??""))}">
+        <td style="font-weight:600">${esc(p.student_name||"—")}</td>
+        <td>${p.grade?`<span class="chip">${esc(p.grade)}</span>`:'<span class="hint">—</span>'}</td>
+        <td style="white-space:nowrap">${progHtml}</td>
+        <td style="white-space:nowrap">${relTime(p.updated_at)} <button class="btn btn-danger btn-sm" data-prog-clear="1">清除该生进度</button></td>
+      </tr>`;
+    }).join("");
+  });
+  wrap.innerHTML=`<table class="asg-table prog-table"><thead><tr><th>学生</th><th>年级</th><th style="min-width:200px">学习进度</th><th>更新时间 / 操作</th></tr></thead><tbody>${html}</tbody></table>`;
+  wrap.querySelectorAll("[data-prog-clear]").forEach(b=>b.onclick=async()=>{
+    const tr=b.closest("tr"); const name=tr.dataset.pname, ref=tr.dataset.pref;
+    if(!confirm(`清除学生「${name}」在这份教材上的学习进度？`)) return;
+    try{
+      const d=await api("/api/course/progress/clear",{method:"POST",body:{name, ref_id:ref}});
+      toast(`已清除 ${d.deleted??0} 条进度记录`);
+      await fetchProgressOverview();
+    }catch(e){ toast(e.message); }
+  });
+}
+$("#progRefresh").onclick=fetchProgressOverview;
+$("#progClearAll").onclick=async()=>{
+  if(!confirm("确定清空全部学生的自主学习进度？此操作不可恢复。")) return;
+  if(!confirm("再次确认：真的要清空全部进度记录吗？")) return;
+  try{
+    let d;
+    try{ d=await api("/api/course/progress/clear",{method:"POST",body:{all:true}}); }
+    catch(e1){
+      const refs=[...new Set(progressItems.map(p=>String(p.ref_id??"")).filter(x=>x!==""))];
+      let deleted=0;
+      for(const ref of refs){ try{ const r=await api("/api/course/progress/clear",{method:"POST",body:{ref_id:ref}}); deleted+=Number(r.deleted)||0; }catch(e2){} }
+      d={deleted};
+    }
+    toast(`已清空 ${d.deleted??0} 条进度记录`);
+    await fetchProgressOverview();
+  }catch(e){ toast(e.message); }
+};
+$("#asgRefresh").addEventListener("click",fetchProgressOverview);
+document.addEventListener("click",e=>{
+  if(e.target.closest('.tab[data-view="user"]')) fetchProgressOverview();
+});
+
+/* 资料开放开关：监听资料列表渲染，注入「开放中 ✓ / 已收回」按钮与弱化样式（不改 renderMaterials 原逻辑） */
+(function(){
+  const listEl=document.getElementById("materialList");
+  if(!listEl) return;
+  let injecting=false;
+  const inject=()=>{
+    if(injecting) return; injecting=true;
+    try{
+      listEl.querySelectorAll(".material-item[data-mid]").forEach(item=>{
+        const m=(typeof materials!=="undefined"?materials:[]).find(x=>Number(x.id)===Number(item.dataset.mid));
+        if(!m) return;
+        const closed=Number(m.open_to_students)!==1;
+        item.classList.toggle("mat-closed",closed);
+        const links=item.querySelector(".material-links");
+        if(!links||links.dataset.openInjected) return;
+        links.dataset.openInjected="1";
+        const badge=document.createElement("span");
+        badge.className="chip mat-hidden";
+        badge.textContent="学生不可见";
+        const btn=document.createElement("button");
+        btn.className="btn btn-sm "+(closed?"btn-light":"btn-ok");
+        btn.textContent=closed?"已收回":"开放中 ✓";
+        btn.onclick=async()=>{
+          const toOpen=closed;
+          if(!toOpen&&!confirm(`收回《${m.name}》后学生将不可见，确定收回？`)) return;
+          try{
+            const d=await api("/api/materials/open",{method:"POST",body:{id:m.id,open:toOpen?1:0}});
+            m.open_to_students=(d.open!==undefined)?Number(d.open):(toOpen?1:0);
+            renderMaterials();
+            toast(toOpen?"已开放，学生可在 /course 自主学习页查看":"已收回，学生端不再显示该资料");
+          }catch(e){ toast(e.message); }
+        };
+        if(closed) links.insertBefore(badge,links.firstChild);
+        links.insertBefore(btn,links.firstChild);
+      });
+    } finally { injecting=false; }
+  };
+  new MutationObserver(inject).observe(listEl,{childList:true,subtree:true});
+  inject();
 })();
 </script>
 </body>
