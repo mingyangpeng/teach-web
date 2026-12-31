@@ -471,7 +471,8 @@
     stageSel.addEventListener('change', function () { fillGrades(); });
     fillGrades();
 
-    // 记住上次选择
+    // 记住上次选择；首次使用默认以五年级学生「花花」自动进入
+    var autoEnter = false;
     try {
       var saved = JSON.parse(localStorage.getItem(PROFILE_KEY) || 'null');
       if (saved && saved.name) {
@@ -481,6 +482,14 @@
           gradeSel.selectedIndex = saved.gradeIdx;
         }
         $('name-input').value = String(saved.name);
+        autoEnter = true;
+      } else {
+        // 默认学生：花花（五年级）
+        stageSel.selectedIndex = 1;
+        fillGrades();
+        gradeSel.selectedIndex = 4;
+        $('name-input').value = '花花';
+        autoEnter = true;
       }
     } catch (e) {}
 
@@ -497,6 +506,7 @@
       openList();
     });
     $('name-input').addEventListener('keydown', function (e) { if (e.key === 'Enter') $('enter-btn').click(); });
+    if (autoEnter) $('enter-btn').click();
   }
 
   /* ================= 教材列表页 ================= */
