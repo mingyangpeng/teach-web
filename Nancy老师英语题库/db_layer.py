@@ -406,6 +406,52 @@ MYSQL_SCHEMA = [
         CONSTRAINT fk_qa_question FOREIGN KEY (question_id) REFERENCES questions(id) ON DELETE CASCADE,
         CONSTRAINT fk_qa_asset FOREIGN KEY (asset_id) REFERENCES assets(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+    """CREATE TABLE IF NOT EXISTS assignments (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        teacher_id INT NOT NULL,
+        client_id VARCHAR(128) NOT NULL DEFAULT '',
+        title VARCHAR(255) NOT NULL,
+        code VARCHAR(12) NOT NULL,
+        question_ids_json LONGTEXT NOT NULL,
+        status ENUM('open','closed') NOT NULL DEFAULT 'open',
+        created_at VARCHAR(32) NOT NULL DEFAULT '',
+        updated_at VARCHAR(32) NOT NULL DEFAULT '',
+        UNIQUE KEY uq_assign_code (code),
+        KEY idx_assign_teacher (teacher_id),
+        CONSTRAINT fk_assign_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+    # 学生免登录匿名作答：以 (assignment_id, student_name) 为身份，不用 student_id 外键
+    """CREATE TABLE IF NOT EXISTS assignment_students (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        teacher_id INT NOT NULL,
+        assignment_id INT NOT NULL,
+        student_name VARCHAR(128) NOT NULL,
+        status ENUM('进行中','已提交') NOT NULL DEFAULT '进行中',
+        score INT NOT NULL DEFAULT 0,
+        total INT NOT NULL DEFAULT 0,
+        started_at VARCHAR(32) NOT NULL DEFAULT '',
+        submitted_at VARCHAR(32) NOT NULL DEFAULT '',
+        UNIQUE KEY uq_as (assignment_id, student_name),
+        KEY idx_as_teacher (teacher_id),
+        CONSTRAINT fk_as_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE,
+        CONSTRAINT fk_as_assign FOREIGN KEY (assignment_id) REFERENCES assignments(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+    # assignment_id 不加外键（便于按作业聚合），删除作业时由服务层手动清理
+    """CREATE TABLE IF NOT EXISTS answer_events (
+        id BIGINT AUTO_INCREMENT PRIMARY KEY,
+        teacher_id INT NOT NULL,
+        assignment_id INT NULL,
+        student_name VARCHAR(128) NOT NULL DEFAULT '',
+        question_id INT NOT NULL,
+        is_correct TINYINT NOT NULL DEFAULT 0,
+        answer_snapshot TEXT,
+        time_spent_sec INT NOT NULL DEFAULT 0,
+        answer_mode ENUM('assignment','practice','redo') NOT NULL DEFAULT 'assignment',
+        created_at VARCHAR(32) NOT NULL DEFAULT '',
+        KEY idx_ae_tsq (teacher_id, student_name, question_id),
+        KEY idx_ae_question (teacher_id, question_id, is_correct),
+        CONSTRAINT fk_ae_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
 ]
 
 

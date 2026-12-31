@@ -1,0 +1,773 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<title>英语课堂答题</title>
+<style>
+  :root {
+    --primary: #4f46e5;
+    --primary-dark: #4338ca;
+    --primary-light: #eef2ff;
+    --danger: #dc2626;
+    --success: #16a34a;
+    --warning: #f59e0b;
+    --text: #1f2937;
+    --text-muted: #6b7280;
+    --border: #e5e7eb;
+    --bg: #f3f4f6;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html { -webkit-text-size-adjust: 100%; }
+  body {
+    font-family: system-ui, -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    font-size: 17px;
+    line-height: 1.6;
+    min-height: 100vh;
+  }
+  .view { display: none; max-width: 640px; margin: 0 auto; padding: 16px; }
+  .view.active { display: block; }
+
+  /* ===== 进入页 ===== */
+  #view-enter { padding-top: 8vh; }
+  .enter-card {
+    background: #fff;
+    border-radius: 16px;
+    padding: 28px 20px;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.08);
+  }
+  .enter-title {
+    text-align: center;
+    font-size: 28px;
+    font-weight: 700;
+    color: var(--primary);
+    margin-bottom: 6px;
+  }
+  .enter-sub {
+    text-align: center;
+    color: var(--text-muted);
+    font-size: 15px;
+    margin-bottom: 24px;
+  }
+  .field-label { display: block; font-weight: 600; margin: 16px 0 8px; font-size: 16px; }
+  .field-input {
+    width: 100%;
+    min-height: 52px;
+    padding: 12px 16px;
+    font-size: 20px;
+    border: 2px solid var(--border);
+    border-radius: 12px;
+    outline: none;
+    background: #fff;
+    color: var(--text);
+    transition: border-color .15s;
+  }
+  .field-input:focus { border-color: var(--primary); }
+  #code-input { letter-spacing: 8px; text-align: center; font-weight: 700; text-transform: uppercase; }
+  .btn {
+    display: block;
+    width: 100%;
+    min-height: 52px;
+    border: none;
+    border-radius: 12px;
+    font-size: 19px;
+    font-weight: 600;
+    cursor: pointer;
+    transition: opacity .15s;
+    -webkit-tap-highlight-color: transparent;
+  }
+  .btn:active { opacity: .85; }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  .btn-primary { background: var(--primary); color: #fff; margin-top: 24px; }
+  .error-msg {
+    display: none;
+    color: var(--danger);
+    background: #fef2f2;
+    border: 1px solid #fecaca;
+    border-radius: 10px;
+    padding: 10px 14px;
+    margin-top: 16px;
+    font-size: 15px;
+  }
+  .error-msg.show { display: block; }
+
+  /* ===== 答题页 ===== */
+  .quiz-header {
+    position: sticky;
+    top: 0;
+    z-index: 10;
+    background: var(--primary);
+    color: #fff;
+    margin: -16px -16px 16px;
+    padding: 14px 16px;
+    border-radius: 0 0 16px 16px;
+    box-shadow: 0 2px 8px rgba(79,70,229,.35);
+  }
+  .quiz-header h1 {
+    font-size: 19px;
+    font-weight: 700;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .quiz-meta {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 4px;
+    font-size: 15px;
+    opacity: .95;
+  }
+  .progress-track {
+    height: 6px;
+    background: rgba(255,255,255,.25);
+    border-radius: 3px;
+    margin-top: 8px;
+    overflow: hidden;
+  }
+  .progress-bar {
+    height: 100%;
+    width: 0;
+    background: #fff;
+    border-radius: 3px;
+    transition: width .25s;
+  }
+  .q-card {
+    background: #fff;
+    border-radius: 14px;
+    padding: 18px 16px;
+    margin-bottom: 16px;
+    box-shadow: 0 1px 6px rgba(0,0,0,0.06);
+  }
+  .q-card.current { box-shadow: 0 0 0 2px var(--primary), 0 1px 6px rgba(0,0,0,0.06); }
+  .q-head { display: flex; align-items: center; gap: 8px; margin-bottom: 10px; }
+  .q-type-badge {
+    display: inline-block;
+    background: var(--primary-light);
+    color: var(--primary);
+    font-size: 13px;
+    font-weight: 600;
+    padding: 3px 10px;
+    border-radius: 999px;
+    white-space: nowrap;
+  }
+  .q-num { color: var(--text-muted); font-size: 14px; }
+  .q-stem {
+    font-size: 18px;
+    white-space: pre-wrap;
+    word-break: break-word;
+    margin-bottom: 12px;
+  }
+  .q-image { display: block; max-width: 100%; height: auto; border-radius: 8px; margin-bottom: 12px; border: 1px solid var(--border); }
+  .q-audio { display: block; width: 100%; margin-bottom: 12px; }
+  .audio-tip { font-size: 13px; color: var(--text-muted); margin: -6px 0 12px; }
+  .option-btn {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    width: 100%;
+    min-height: 50px;
+    padding: 10px 14px;
+    margin-bottom: 10px;
+    border: 2px solid var(--border);
+    border-radius: 12px;
+    background: #fff;
+    font-size: 17px;
+    text-align: left;
+    cursor: pointer;
+    transition: all .12s;
+    -webkit-tap-highlight-color: transparent;
+    word-break: break-word;
+  }
+  .option-btn .opt-letter {
+    flex: none;
+    width: 32px;
+    height: 32px;
+    line-height: 30px;
+    text-align: center;
+    border-radius: 50%;
+    border: 2px solid var(--border);
+    font-weight: 700;
+    font-size: 15px;
+  }
+  .option-btn.selected { border-color: var(--primary); background: var(--primary-light); color: var(--primary-dark); }
+  .option-btn.selected .opt-letter { border-color: var(--primary); background: var(--primary); color: #fff; }
+  .q-textarea {
+    width: 100%;
+    min-height: 110px;
+    padding: 12px 14px;
+    font-size: 17px;
+    border: 2px solid var(--border);
+    border-radius: 12px;
+    resize: vertical;
+    outline: none;
+    font-family: inherit;
+    line-height: 1.5;
+  }
+  .q-textarea:focus { border-color: var(--primary); }
+  .submit-bar { padding: 8px 0 24px; }
+
+  /* ===== 结果页 ===== */
+  .result-score-card {
+    background: #fff;
+    border-radius: 16px;
+    text-align: center;
+    padding: 28px 16px;
+    margin-bottom: 16px;
+    box-shadow: 0 2px 12px rgba(0,0,0,0.08);
+  }
+  .score-big { font-size: 52px; font-weight: 800; color: var(--primary); line-height: 1.2; }
+  .score-total { font-size: 16px; color: var(--text-muted); margin-top: 6px; }
+  .r-card { background: #fff; border-radius: 14px; padding: 16px; margin-bottom: 12px; box-shadow: 0 1px 6px rgba(0,0,0,0.06); }
+  .r-card.correct { border-left: 5px solid var(--success); }
+  .r-card.wrong { border-left: 5px solid var(--danger); }
+  .r-card.subjective { border-left: 5px solid var(--warning); }
+  .r-mark { font-size: 20px; font-weight: 800; margin-right: 8px; }
+  .r-mark.ok { color: var(--success); }
+  .r-mark.no { color: var(--danger); }
+  .r-badge {
+    display: inline-block;
+    font-size: 12px;
+    font-weight: 600;
+    padding: 2px 10px;
+    border-radius: 999px;
+    vertical-align: middle;
+  }
+  .r-badge.pending { background: #fef3c7; color: #92400e; }
+  .r-stem { font-size: 16px; white-space: pre-wrap; word-break: break-word; margin: 8px 0; }
+  .r-line { font-size: 15px; margin-top: 6px; word-break: break-word; }
+  .r-line b { font-weight: 600; }
+  .r-analysis {
+    margin-top: 8px;
+    padding: 10px 12px;
+    background: var(--primary-light);
+    border-radius: 10px;
+    font-size: 15px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  .again-bar { padding: 8px 0 24px; }
+  .btn-secondary { background: #fff; color: var(--primary); border: 2px solid var(--primary); }
+
+  .loading-mask {
+    position: fixed;
+    inset: 0;
+    background: rgba(255,255,255,.8);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+    font-size: 17px;
+    color: var(--text-muted);
+  }
+  .loading-mask.show { display: flex; }
+</style>
+</head>
+<body>
+
+<!-- ===== 进入页 ===== -->
+<div id="view-enter" class="view active">
+  <div class="enter-card">
+    <h1 class="enter-title">英语课堂答题</h1>
+    <p class="enter-sub">输入老师投屏的口令和你的姓名开始答题</p>
+    <label class="field-label" for="code-input">答题口令（6 位）</label>
+    <input id="code-input" class="field-input" type="text" inputmode="text" autocomplete="off"
+           maxlength="6" placeholder="请输入口令">
+    <label class="field-label" for="name-input">你的姓名</label>
+    <input id="name-input" class="field-input" type="text" autocomplete="off"
+           maxlength="20" placeholder="请输入姓名">
+    <button id="btn-enter" class="btn btn-primary" type="button">进入答题</button>
+    <div id="enter-error" class="error-msg" role="alert"></div>
+  </div>
+</div>
+
+<!-- ===== 答题页 ===== -->
+<div id="view-quiz" class="view">
+  <header class="quiz-header">
+    <h1 id="quiz-title">英语作业</h1>
+    <div class="quiz-meta">
+      <span id="quiz-progress">0/0</span>
+      <span id="quiz-name">同学</span>
+    </div>
+    <div class="progress-track"><div id="quiz-progress-bar" class="progress-bar"></div></div>
+  </header>
+  <div id="quiz-list"></div>
+  <div class="submit-bar">
+    <button id="btn-submit" class="btn btn-primary" type="button">提交答案</button>
+    <div id="quiz-error" class="error-msg" role="alert"></div>
+  </div>
+</div>
+
+<!-- ===== 结果页 ===== -->
+<div id="view-result" class="view">
+  <div class="result-score-card">
+    <div id="result-score" class="score-big">0/0</div>
+    <div id="result-total" class="score-total">得分 0 分（满分 0 分，共 0 题）</div>
+  </div>
+  <div id="result-list"></div>
+  <div class="again-bar">
+    <button id="btn-again" class="btn btn-secondary" type="button">再答一次</button>
+    <div id="result-error" class="error-msg" role="alert"></div>
+  </div>
+</div>
+
+<div id="loading-mask" class="loading-mask">加载中，请稍候…</div>
+
+<script>
+(function () {
+  'use strict';
+
+  // ---------- 状态 ----------
+  var state = {
+    code: '',
+    name: '',
+    title: '',
+    questions: [],
+    answers: {},        // id -> 用户答案（字符串）
+    enterTime: {},      // id -> 进入该题的时间戳（ms）
+    timeSpent: {},      // id -> 累计作答秒数
+    results: null,
+    score: 0,
+    total: 0
+  };
+
+  // ---------- 工具 ----------
+  function $(id) { return document.getElementById(id); }
+
+  function showView(name) {
+    ['view-enter', 'view-quiz', 'view-result'].forEach(function (v) {
+      $(v).classList.toggle('active', v === name);
+    });
+    window.scrollTo(0, 0);
+  }
+
+  function showError(id, msg) {
+    var el = $(id);
+    el.textContent = msg;
+    el.classList.add('show');
+  }
+
+  function hideError(id) {
+    var el = $(id);
+    el.textContent = '';
+    el.classList.remove('show');
+  }
+
+  function setLoading(on) {
+    $('loading-mask').classList.toggle('show', !!on);
+  }
+
+  function validCodeChar(ch) {
+    // 口令允许：数字、大写字母、连字符、下划线
+    return /[0-9A-Z\-_]/.test(ch);
+  }
+
+  function api(path, opts) {
+    return fetch(path, opts).then(function (res) {
+      return res.json().catch(function () { return {}; }).then(function (data) {
+        if (!res.ok) {
+          throw new Error((data && data.error) || '请求失败（' + res.status + '），请稍后重试');
+        }
+        return data;
+      });
+    });
+  }
+
+  var TYPE_LABELS = {
+    '选择题': '选择题', '首字母填空': '首字母填空', '用单词适当形式填空': '词汇填空',
+    '听力': '听力', '补全对话': '补全对话', '常规阅读': '阅读理解', '任务型阅读': '任务型阅读',
+    '七选五': '七选五', '完形填空': '完形填空', '语法填空': '语法填空', '简答题': '简答题',
+    '书面表达': '书面表达', '按要求改句子': '句型转换',
+    'single_choice': '单选题', 'multi_choice': '多选题', 'choice': '选择题',
+    'fill_blank': '填空题', 'true_false': '判断题', 'essay': '主观题'
+  };
+  function typeLabel(qtype) {
+    return TYPE_LABELS[qtype] || (qtype || '其他题');
+  }
+  // 系统题型为中文枚举；有选项的一律按选择交互（单选），否则文本输入
+  function isChoiceType(qtype, q) {
+    if (q && Array.isArray(q.options) && q.options.length > 0) return true;
+    return qtype === 'single_choice' || qtype === 'multi_choice' ||
+           qtype === 'choice' || qtype === 'true_false';
+  }
+
+  var LETTERS = ['A', 'B', 'C', 'D', 'E', 'F', 'G'];
+
+  // ---------- 进入页 ----------
+
+  // 口令输入：自动大写、过滤非法字符
+  $('code-input').addEventListener('input', function () {
+    var v = this.value.toUpperCase().split('').filter(validCodeChar).join('');
+    if (v !== this.value) { this.value = v; }
+    hideError('enter-error');
+  });
+
+  $('name-input').addEventListener('input', function () {
+    hideError('enter-error');
+  });
+
+  $('btn-enter').addEventListener('click', function () {
+    var code = $('code-input').value.trim().toUpperCase();
+    var name = $('name-input').value.trim();
+    hideError('enter-error');
+    if (!code) {
+      showError('enter-error', '请输入答题口令');
+      return;
+    }
+    if (code.length !== 6) {
+      showError('enter-error', '口令为 6 位，请核对老师投屏的口令');
+      return;
+    }
+    if (!name) {
+      showError('enter-error', '请输入你的姓名');
+      return;
+    }
+
+    setLoading(true);
+    // 第一步：验证口令
+    api('/api/answer/' + encodeURIComponent(code))
+      .then(function (data) {
+        state.code = code;
+        state.name = name;
+        state.title = data.title || '英语作业';
+        state.questionCount = data.question_count || 0;
+        // 第二步：开始答题，拉取题目
+        return api('/api/answer/' + encodeURIComponent(code) + '/start', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ name: name })
+        });
+      })
+      .then(function (data) {
+        state.title = data.title || state.title;
+        state.questions = (data.questions || []).slice();
+        if (!state.questions.length) {
+          showError('enter-error', '该作业暂无题目，请联系老师');
+          return;
+        }
+        buildQuiz();
+        showView('view-quiz');
+      })
+      .catch(function (err) {
+        showError('enter-error', err.message || '进入失败，请检查口令后重试');
+      })
+      .then(function () { setLoading(false); });
+  });
+
+  $('name-input').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { $('btn-enter').click(); }
+  });
+  $('code-input').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { $('name-input').focus(); }
+  });
+
+  // ---------- 答题页 ----------
+
+  function markEnterTime(id) {
+    if (state.enterTime[id] === undefined) {
+      state.enterTime[id] = Date.now();
+    }
+  }
+
+  function buildQuiz() {
+    state.answers = {};
+    state.enterTime = {};
+    state.timeSpent = {};
+    $('quiz-title').textContent = state.title;
+    $('quiz-name').textContent = state.name;
+    $('quiz-progress').textContent = '0/' + state.questions.length;
+    $('quiz-progress-bar').style.width = '0%';
+
+    var list = $('quiz-list');
+    list.innerHTML = '';
+
+    state.questions.forEach(function (q, idx) {
+      var card = document.createElement('div');
+      card.className = 'q-card';
+      card.id = 'q-card-' + q.id;
+
+      // 题头：题型徽标 + 序号
+      var head = document.createElement('div');
+      head.className = 'q-head';
+      var badge = document.createElement('span');
+      badge.className = 'q-type-badge';
+      badge.textContent = typeLabel(q.qtype);
+      var num = document.createElement('span');
+      num.className = 'q-num';
+      num.textContent = '第 ' + (idx + 1) + ' 题';
+      head.appendChild(badge);
+      head.appendChild(num);
+      card.appendChild(head);
+
+      // 题干（保留换行）
+      var stem = document.createElement('div');
+      stem.className = 'q-stem';
+      stem.textContent = q.stem || '';
+      card.appendChild(stem);
+
+      // 资源：题干图 / 听力音频
+      var assets = q.assets || [];
+      assets.forEach(function (a) {
+        if (!a || !a.url) { return; }
+        if (a.role === 'stem_image') {
+          var img = document.createElement('img');
+          img.className = 'q-image';
+          img.src = a.url;
+          img.alt = '题目图片';
+          card.appendChild(img);
+        } else if (a.role === 'stem_audio' || a.role === 'passage_audio') {
+          var audio = document.createElement('audio');
+          audio.className = 'q-audio';
+          audio.src = a.url;
+          audio.controls = true;
+          audio.preload = 'none';
+          card.appendChild(audio);
+          var tip = document.createElement('p');
+          tip.className = 'audio-tip';
+          tip.textContent = '听力音频，答题期间可反复播放';
+          card.appendChild(tip);
+        }
+      });
+
+      // 答题控件
+      if (isChoiceType(q.qtype, q) && Array.isArray(q.options) && q.options.length) {
+        var optWrap = document.createElement('div');
+        optWrap.className = 'option-wrap';
+        q.options.forEach(function (opt, oi) {
+          var letter = LETTERS[oi] || String(oi + 1);
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'option-btn';
+          btn.setAttribute('data-id', q.id);
+          btn.setAttribute('data-value', letter);
+          var spanLetter = document.createElement('span');
+          spanLetter.className = 'opt-letter';
+          spanLetter.textContent = letter;
+          var spanText = document.createElement('span');
+          spanText.textContent = opt;
+          btn.appendChild(spanLetter);
+          btn.appendChild(spanText);
+          btn.addEventListener('click', function () {
+            selectOption(q.id, letter, optWrap);
+            markEnterTime(q.id);
+          });
+          optWrap.appendChild(btn);
+        });
+        card.appendChild(optWrap);
+      } else {
+        var ta = document.createElement('textarea');
+        ta.className = 'q-textarea';
+        ta.id = 'q-input-' + q.id;
+        ta.placeholder = '在此输入答案';
+        ta.setAttribute('data-id', q.id);
+        ta.addEventListener('focus', function () { markEnterTime(q.id); });
+        ta.addEventListener('input', function () {
+          state.answers[this.getAttribute('data-id')] = this.value;
+          updateProgress();
+        });
+        card.appendChild(ta);
+      }
+
+      list.appendChild(card);
+      markEnterTime(q.id);
+    });
+  }
+
+  function selectOption(id, letter, wrap) {
+    state.answers[id] = letter;
+    Array.prototype.forEach.call(wrap.children, function (btn) {
+      btn.classList.toggle('selected', btn.getAttribute('data-value') === letter);
+    });
+    updateProgress();
+  }
+
+  function updateProgress() {
+    var done = 0;
+    state.questions.forEach(function (q) {
+      var a = state.answers[q.id];
+      if (a !== undefined && a !== null && String(a).trim() !== '') { done++; }
+    });
+    $('quiz-progress').textContent = done + '/' + state.questions.length;
+    var pct = state.questions.length ? (done / state.questions.length * 100) : 0;
+    $('quiz-progress-bar').style.width = pct + '%';
+  }
+
+  function collectTimeSpent() {
+    state.questions.forEach(function (q) {
+      var enter = state.enterTime[q.id];
+      if (enter !== undefined) {
+        var sec = Math.round((Date.now() - enter) / 1000);
+        state.timeSpent[q.id] = Math.max(1, sec);
+      } else {
+        state.timeSpent[q.id] = 0;
+      }
+    });
+  }
+
+  $('btn-submit').addEventListener('click', function () {
+    hideError('quiz-error');
+    var unanswered = 0;
+    state.questions.forEach(function (q) {
+      var a = state.answers[q.id];
+      if (a === undefined || String(a).trim() === '') { unanswered++; }
+    });
+    var msg = unanswered > 0
+      ? '你还有 ' + unanswered + ' 题未作答，确定要提交吗？'
+      : '全部题目已作答，确定提交吗？';
+    if (!window.confirm(msg)) { return; }
+
+    collectTimeSpent();
+    var answers = state.questions.map(function (q) {
+      return {
+        id: q.id,
+        answer: state.answers[q.id] !== undefined ? state.answers[q.id] : '',
+        time_spent_sec: state.timeSpent[q.id] || 0
+      };
+    });
+
+    setLoading(true);
+    api('/api/answer/' + encodeURIComponent(state.code) + '/submit', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: state.name, answers: answers })
+    })
+      .then(function (data) {
+        state.results = data.results || [];
+        state.score = data.score;
+        state.total = data.total;
+        state.totalQuestions = data.total_questions;
+        buildResult();
+        showView('view-result');
+      })
+      .catch(function (err) {
+        showError('quiz-error', err.message || '提交失败，请重试');
+      })
+      .then(function () { setLoading(false); });
+  });
+
+  // ---------- 结果页 ----------
+
+  function isSubjective(q) {
+    return !!q && !isChoiceType(q.qtype, q);
+  }
+
+  function buildResult() {
+    var correctCount = 0;
+    var pendingCount = 0;
+    state.results.forEach(function (r) {
+      var q = findQuestion(r.id);
+      if (isSubjective(q)) { pendingCount++; }
+      else if (r.is_correct) { correctCount++; }
+    });
+
+    var score = state.score !== undefined ? state.score : correctCount;
+    var total = state.total !== undefined ? state.total : correctCount;
+    var totalQ = state.totalQuestions !== undefined ? state.totalQuestions
+                 : (state.results.length || state.questions.length);
+
+    $('result-score').textContent = score + '/' + total;
+    $('result-total').textContent = '得分 ' + score + ' 分（满分 ' + total + ' 分，共 ' + totalQ + ' 题）' +
+      (pendingCount > 0 ? '，另有 ' + pendingCount + ' 道主观题待老师批改' : '');
+
+    var list = $('result-list');
+    list.innerHTML = '';
+
+    state.results.forEach(function (r, idx) {
+      var q = findQuestion(r.id);
+      var subjective = isSubjective(q);
+      var card = document.createElement('div');
+      card.className = 'r-card ' + (subjective ? 'subjective' : (r.is_correct ? 'correct' : 'wrong'));
+
+      // 标记行
+      var markWrap = document.createElement('div');
+      var mark = document.createElement('span');
+      mark.className = 'r-mark ' + (subjective ? 'no' : (r.is_correct ? 'ok' : 'no'));
+      mark.textContent = subjective ? '✎' : (r.is_correct ? '✓' : '✗');
+      markWrap.appendChild(mark);
+      var numSpan = document.createElement('span');
+      numSpan.textContent = '第 ' + (idx + 1) + ' 题 · ' + typeLabel(q ? q.qtype : '');
+      markWrap.appendChild(numSpan);
+      if (subjective) {
+        var badge = document.createElement('span');
+        badge.className = 'r-badge pending';
+        badge.textContent = '主观题待老师批改';
+        markWrap.appendChild(document.createTextNode(' '));
+        markWrap.appendChild(badge);
+      }
+      card.appendChild(markWrap);
+
+      // 题干
+      var stem = document.createElement('div');
+      stem.className = 'r-stem';
+      stem.textContent = q ? (q.stem || '') : '';
+      card.appendChild(stem);
+
+      // 你的答案
+      var your = document.createElement('div');
+      your.className = 'r-line';
+      your.innerHTML = '<b>你的答案：</b>';
+      your.appendChild(document.createTextNode(
+        (r.your_answer !== undefined && r.your_answer !== null && String(r.your_answer) !== '')
+          ? String(r.your_answer) : '（未作答）'));
+      card.appendChild(your);
+
+      // 正确答案
+      if (!subjective || (r.correct_answer !== undefined && r.correct_answer !== null && String(r.correct_answer) !== '')) {
+        var correctLine = document.createElement('div');
+        correctLine.className = 'r-line';
+        correctLine.innerHTML = '<b>' + (subjective ? '参考答案：' : '正确答案：') + '</b>';
+        correctLine.appendChild(document.createTextNode(String(r.correct_answer)));
+        card.appendChild(correctLine);
+      }
+
+      // 解析
+      if (r.analysis) {
+        var ana = document.createElement('div');
+        ana.className = 'r-analysis';
+        ana.textContent = '解析：' + r.analysis;
+        card.appendChild(ana);
+      }
+
+      list.appendChild(card);
+    });
+  }
+
+  function findQuestion(id) {
+    for (var i = 0; i < state.questions.length; i++) {
+      if (String(state.questions[i].id) === String(id)) { return state.questions[i]; }
+    }
+    return null;
+  }
+
+  // 再答一次：同名重新 start，提交会覆盖上次记录
+  $('btn-again').addEventListener('click', function () {
+    hideError('result-error');
+    if (!window.confirm('确定要再答一次吗？本次成绩提交后会覆盖上一次记录。')) { return; }
+    setLoading(true);
+    api('/api/answer/' + encodeURIComponent(state.code) + '/start', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ name: state.name })
+    })
+      .then(function (data) {
+        state.title = data.title || state.title;
+        state.questions = (data.questions || []).slice();
+        if (!state.questions.length) {
+          showError('result-error', '该作业暂无题目');
+          return;
+        }
+        buildQuiz();
+        showView('view-quiz');
+      })
+      .catch(function (err) {
+        showError('result-error', err.message || '重新开始失败，请重试');
+      })
+      .then(function () { setLoading(false); });
+  });
+
+})();
+</script>
+</body>
+</html>

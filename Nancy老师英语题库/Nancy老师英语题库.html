@@ -313,6 +313,18 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
 .env-card p{line-height:1.85;color:#4b5563;margin:0 0 14px}
 .env-card code{background:#f1f5f9;border:1px solid #e2e8f0;padding:2px 6px;border-radius:5px;font-size:13px}
 .env-card a{display:inline-block;margin-top:6px;text-decoration:none}
+/* 作业下发（M2） */
+.asg-table{width:100%;border-collapse:collapse;font-size:13px}
+.asg-table th{text-align:left;color:var(--mut);font-weight:600;padding:8px 10px;border-bottom:2px solid var(--line);white-space:nowrap}
+.asg-table td{padding:9px 10px;border-bottom:1px solid var(--line);vertical-align:middle}
+.asg-table tr:last-child td{border-bottom:0}
+.chip.asg-open{background:#dcfce7;color:#166534}
+.chip.asg-closed{background:#fee2e2;color:#b91c1c}
+.asg-code-box{text-align:center;padding:20px 12px 8px}
+.asg-code-big{font-size:46px;font-weight:800;letter-spacing:8px;color:var(--pri);font-family:ui-monospace,Menlo,Consolas,monospace;margin-top:10px}
+.asg-link{font-size:13px;color:#374151;word-break:break-all;background:#f1f5f9;border:1px solid var(--line);border-radius:8px;padding:8px 14px;display:inline-block;margin-top:12px}
+.asg-bar{height:10px;background:#e5e7eb;border-radius:10px;overflow:hidden;margin-top:5px}
+.asg-bar i{display:block;height:100%;background:var(--pri);transition:width .2s}
 @media print{
   body{background:#fff}
   .topbar,.tabs,.noprint,.modal,.toast{display:none!important}
@@ -457,6 +469,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
         <button id="bkSave" class="btn btn-primary btn-sm">💾 保存方案</button>
         <button id="bkWord" class="btn btn-primary btn-sm">📄 学生版 Word</button>
         <button id="bkWordAns" class="btn btn-primary btn-sm">📄 教师版含答案</button>
+        <button id="bkPublish" class="btn btn-ok btn-sm" title="把篮中题目发布为在线作业，学生凭口令码作答">📤 发布作业</button>
         <button id="bkClear" class="btn btn-danger btn-sm">清空篮子</button>
       </div>
       <div class="filters" style="margin-top:8px">
@@ -788,6 +801,12 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
         <div class="student-list" id="studentList"></div>
       </div>
     </div>
+    <div class="panel noprint" style="margin-top:16px">
+      <div class="panel-title">📋 作业管理</div>
+      <div class="hint">在「组卷篮」选好题目后点「📤 发布作业」，作业会出现在这里；可查看作答明细、开放/关闭作业或删除。</div>
+      <div class="row-actions" style="margin-top:8px"><button id="asgRefresh" class="btn btn-light btn-sm">🔄 刷新列表</button></div>
+      <div id="asgListWrap" style="margin-top:12px;overflow:auto"></div>
+    </div>
   </section>
 
   <section class="view" id="view-accounts">
@@ -878,6 +897,56 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
       <button type="button" id="apRun" class="btn btn-light">🎲 生成选题</button>
       <button type="button" id="apToBasket" class="btn btn-primary" disabled>全部加入组卷篮</button>
     </div>
+  </div>
+</div>
+
+<!-- 发布作业 -->
+<div id="publishModal" class="modal" hidden>
+  <div class="modal-backdrop" data-close-pub></div>
+  <div class="modal-dialog" style="width:min(560px,100%)">
+    <div class="modal-header"><h2>📤 发布作业</h2><button class="icon-btn" data-close-pub>×</button></div>
+    <div id="pubStepForm">
+      <div class="modal-body">
+        <div class="fld"><label>作业标题</label><input id="pubTitle" placeholder="如 五年级一般过去时专项练习"></div>
+        <div class="stat" id="pubCount" style="margin-top:10px"></div>
+        <div class="hint">发布后学生会得到一个口令码，在 <b>本页地址 + /student</b> 输入口令码即可作答；发布成功后可在「教师与学生 → 📋 作业管理」查看进度、开放/关闭作业。</div>
+      </div>
+      <div class="modal-footer">
+        <button type="button" class="btn btn-light" data-close-pub>取消</button>
+        <button type="button" id="pubSubmit" class="btn btn-primary">发布作业</button>
+      </div>
+    </div>
+    <div id="pubStepDone" hidden>
+      <div class="modal-body asg-code-box">
+        <div style="font-size:14px;color:var(--mut)">发布成功！请把口令码告诉学生：</div>
+        <div class="asg-code-big" id="pubCode">------</div>
+        <div style="font-size:14px;font-weight:700;color:#374151;margin-top:12px" id="pubDoneTitle"></div>
+        <div style="font-size:13px;color:var(--mut);margin-top:8px">学生作答地址：</div>
+        <div class="asg-link" id="pubLink"></div>
+        <div class="row-actions" style="justify-content:center;margin-top:14px">
+          <button type="button" id="pubCopyCode" class="btn btn-primary">复制口令</button>
+          <button type="button" id="pubCopyLink" class="btn btn-light">复制链接</button>
+        </div>
+        <div class="hint" style="text-align:center">若复制失败，请手工选中上方文字复制。</div>
+      </div>
+      <div class="modal-footer"><button type="button" class="btn btn-primary" data-close-pub>完成</button></div>
+    </div>
+  </div>
+</div>
+
+<!-- 作业详情 -->
+<div id="asgDetailModal" class="modal" hidden>
+  <div class="modal-backdrop" data-close-asgd></div>
+  <div class="modal-dialog wide">
+    <div class="modal-header"><h2 id="asgdTitle">作业详情</h2><button class="icon-btn" data-close-asgd>×</button></div>
+    <div class="modal-body">
+      <div class="stat" id="asgdStat"></div>
+      <div class="panel-title" style="font-size:14px;margin-bottom:8px">学生作答明细</div>
+      <div style="overflow:auto"><table class="asg-table" id="asgdStudents"></table></div>
+      <div class="panel-title" style="font-size:14px;margin:18px 0 8px">每题正确率</div>
+      <div id="asgdPerQ" style="display:flex;flex-direction:column;gap:12px"></div>
+    </div>
+    <div class="modal-footer"><button type="button" class="btn btn-light" data-close-asgd>关闭</button></div>
   </div>
 </div>
 
@@ -3744,6 +3813,119 @@ $("#bkDelSaved").onclick=async()=>{
   catch(e){ toast(e.message); }
 };
 
+/* ============ M2 作业下发：发布作业 / 作业管理 ============ */
+function copyText(text, okMsg){
+  if(navigator.clipboard && navigator.clipboard.writeText){
+    navigator.clipboard.writeText(text).then(()=>toast(okMsg||"已复制")).catch(()=>toast("自动复制失败，请手工选中文字复制"));
+  }else toast("当前浏览器不支持自动复制，请手工选中文字复制");
+}
+function pubOpen(){
+  if(!basket.length){ toast("组卷篮是空的，先去「题库管理」加题入篮"); return; }
+  const d=new Date(), p=n=>String(n).padStart(2,"0");
+  $("#pubTitle").value="英语练习 "+d.getFullYear()+"-"+p(d.getMonth()+1)+"-"+p(d.getDate());
+  $("#pubCount").innerHTML=`篮中共 <b>${basket.length}</b> 题 · 总分 <b>${Math.round(basket.reduce((s,b)=>s+(b.score||0),0)*10)/10}</b> 分`;
+  $("#pubStepForm").hidden=false; $("#pubStepDone").hidden=true; $("#pubSubmit").disabled=false;
+  $("#publishModal").hidden=false;
+}
+function pubClose(){ $("#publishModal").hidden=true; }
+$$('[data-close-pub]').forEach(el=>el.onclick=pubClose);
+$("#bkPublish").onclick=pubOpen;
+$("#pubSubmit").onclick=async()=>{
+  const title=($("#pubTitle").value||"").trim();
+  if(!title){ toast("请填写作业标题"); return; }
+  const ids=basket.map(b=>b.id).filter(Boolean);
+  if(!ids.length){ toast("组卷篮里没有可用题目"); return; }
+  $("#pubSubmit").disabled=true;
+  try{
+    const d=await api("/api/assignments",{method:"POST",body:{title,question_ids:ids}});
+    const a=d.assignment||{};
+    $("#pubCode").textContent=a.code||"------";
+    $("#pubDoneTitle").textContent="《"+(a.title||title)+"》· 共 "+(a.question_count??ids.length)+" 题";
+    $("#pubLink").textContent=location.origin+"/student";
+    $("#pubCopyCode").onclick=()=>copyText(a.code,"口令码已复制");
+    $("#pubCopyLink").onclick=()=>copyText(location.origin+"/student","链接已复制");
+    $("#pubStepForm").hidden=true; $("#pubStepDone").hidden=false;
+    toast("作业发布成功");
+  }catch(e){ toast(e.message); }
+  $("#pubSubmit").disabled=false;
+};
+
+let assignments=[];
+async function fetchAssignments(){
+  const wrap=$("#asgListWrap");
+  try{
+    const d=await api("/api/assignments");
+    assignments=d.assignments||[];
+  }catch(e){ assignments=[]; wrap.innerHTML='<div class="hint">作业列表加载失败：'+esc(e.message)+'（如接口未上线请确认后端服务）</div>'; return; }
+  renderAssignments();
+}
+function renderAssignments(){
+  const wrap=$("#asgListWrap");
+  if(!assignments.length){ wrap.innerHTML='<div class="hint">还没有发布过作业。去「组卷篮」选题后点「📤 发布作业」。</div>'; return; }
+  wrap.innerHTML=`<table class="asg-table"><thead><tr><th>标题</th><th>口令码</th><th>状态</th><th>已交 / 总人数</th><th>题目数</th><th>平均分</th><th>创建时间</th><th>操作</th></tr></thead><tbody>`+
+    assignments.map(a=>`<tr>
+      <td style="font-weight:600">${esc(a.title)}</td>
+      <td><span class="chip">${esc(a.code||"—")}</span></td>
+      <td>${a.status==="closed"?'<span class="chip asg-closed">已关闭</span>':'<span class="chip asg-open">开放中</span>'}</td>
+      <td>${a.submitted_count??0} / ${a.total_count??0}</td>
+      <td>${a.question_count??0}</td>
+      <td>${a.avg_score==null?"—":a.avg_score}</td>
+      <td>${esc(String(a.created_at||"—").slice(0,16).replace("T"," "))}</td>
+      <td style="white-space:nowrap">
+        <button class="btn btn-light btn-sm" data-asg-detail="${a.id}">详情</button>
+        <button class="btn btn-ok btn-sm" data-asg-toggle="${a.id}">${a.status==="closed"?"开放":"关闭"}</button>
+        <button class="btn btn-danger btn-sm" data-asg-del="${a.id}">删除</button>
+      </td></tr>`).join("")+`</tbody></table>`;
+  wrap.querySelectorAll("[data-asg-detail]").forEach(b=>b.onclick=()=>asgDetail(+b.dataset.asgDetail));
+  wrap.querySelectorAll("[data-asg-toggle]").forEach(b=>b.onclick=async()=>{
+    const a=assignments.find(x=>x.id===+b.dataset.asgToggle); if(!a) return;
+    const to=a.status==="closed"?"open":"closed";
+    if(!confirm((to==="closed"?"关闭":"开放")+"作业《"+a.title+"》？")) return;
+    try{ await api("/api/assignments/set-status",{method:"POST",body:{id:a.id,status:to}}); a.status=to; renderAssignments(); toast(to==="closed"?"作业已关闭，学生暂不可作答":"作业已开放"); }
+    catch(e){ toast(e.message); }
+  });
+  wrap.querySelectorAll("[data-asg-del]").forEach(b=>b.onclick=async()=>{
+    const a=assignments.find(x=>x.id===+b.dataset.asgDel); if(!a) return;
+    if(!confirm("删除作业《"+a.title+"》？作答记录将一并清除，不可恢复。")) return;
+    try{ await api("/api/assignments?id="+a.id,{method:"DELETE"}); await fetchAssignments(); toast("已删除作业"); }
+    catch(e){ toast(e.message); }
+  });
+}
+$("#asgRefresh").onclick=fetchAssignments;
+
+async function asgDetail(id){
+  $("#asgDetailModal").hidden=false;
+  $("#asgdTitle").textContent="作业详情";
+  $("#asgdStat").textContent="加载中…"; $("#asgdStudents").innerHTML=""; $("#asgdPerQ").innerHTML="";
+  try{
+    const d=await api("/api/assignments/detail?id="+id);
+    const a=d.assignment||{}, students=d.students||[], perQ=d.per_question||[];
+    const submitted=a.submitted_count!=null?a.submitted_count:students.filter(s=>s.status==="已提交").length;
+    $("#asgdTitle").textContent="作业详情 · "+(a.title||"");
+    $("#asgdStat").innerHTML=`<span>口令码 <b>${esc(a.code||"—")}</b></span><span>已提交 <b>${submitted}</b> / ${students.length}</span><span>题目数 <b>${a.question_count??perQ.length}</b></span>`;
+    $("#asgdStudents").innerHTML=`<thead><tr><th>姓名</th><th>状态</th><th>得分</th><th>提交时间</th></tr></thead><tbody>`+
+      (students.length?students.map(s=>`<tr>
+        <td style="font-weight:600">${esc(s.student_name)}</td>
+        <td>${s.status==="已提交"?'<span class="chip asg-open">已提交</span>':'<span class="chip">未提交</span>'}</td>
+        <td>${s.score==null?"—":s.score+(s.total!=null?" / "+s.total:"")}</td>
+        <td>${esc(s.submitted_at?String(s.submitted_at).slice(0,16).replace("T"," "):"—")}</td>
+      </tr>`).join(""):`<tr><td colspan="4" class="hint" style="text-align:center">还没有学生作答</td></tr>`)+`</tbody>`;
+    $("#asgdPerQ").innerHTML=perQ.length?perQ.map(p=>{
+      let rate=Number(p.correct_rate)||0; if(rate<=1) rate*=100; rate=Math.round(rate);
+      const answ=p.answered??0, corr=p.correct??0;
+      return `<div>
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:10px;font-size:13px">
+          <span style="flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(p.stem)}">${esc(p.stem)}</span>
+          <span class="chip type">${esc(p.qtype||"")}</span>
+          <span style="color:var(--mut);white-space:nowrap">答对 <b style="color:var(--pri)">${corr}</b>/${answ} · 正确率 <b style="color:var(--pri)">${rate}%</b></span>
+        </div>
+        <div class="asg-bar"><i style="width:${Math.min(100,Math.max(0,rate))}%"></i></div>
+      </div>`;
+    }).join(""):'<div class="hint">暂无每题统计</div>';
+  }catch(e){ $("#asgdStat").textContent="加载失败："+e.message; }
+}
+$$('[data-close-asgd]').forEach(el=>el.onclick=()=>{ $("#asgDetailModal").hidden=true; });
+
 /* ============ 视图切换 ============ */
 $$(".tab").forEach(t=>t.onclick=()=>{
   $$(".tab").forEach(x=>x.classList.remove("active")); t.classList.add("active");
@@ -3757,7 +3939,7 @@ $$(".tab").forEach(t=>t.onclick=()=>{
   if(t.dataset.view==="ocr") fetchOcrHistory();
   if(t.dataset.view==="ai") loadAiConfig();
   if(t.dataset.view==="records") fetchRecords();
-  if(t.dataset.view==="user"){ renderStudentList(); applyUser(); }
+  if(t.dataset.view==="user"){ renderStudentList(); applyUser(); fetchAssignments(); }
   if(t.dataset.view==="accounts") fetchAccounts();
   if(t.dataset.view==="wrong"){ renderWrong(); fetchRecords(); }
   if(t.dataset.view==="keyboard") renderKeyBoard();

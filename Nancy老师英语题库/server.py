@@ -54,6 +54,68 @@ def category_of(qtype, fallback=""):
     return CATEGORIES.get(qtype, fallback or "未分类")
 
 
+# ---------- 作业下发（M2） ----------
+
+# 口令字符集：去混淆（无 0/1/I/L/O）
+ASSIGN_CODE_CHARS = "23456789ABCDEFGHJKMNPQRSTUVWXYZ"
+# 客观题型：normalize 后全等判分；其余题型（阅读/完形/语法填空/书面表达等）为主观题，待老师批改
+OBJECTIVE_QTYPES = {"选择题", "首字母填空", "用单词适当形式填空"}
+SUBJECTIVE_NOTE = "主观题待老师批改"
+ANSWER_STRIP_PUNCT = ".,!?;:'\"()[]{}<>《》「」『』【】（）—…·、，。！？；：“”‘’"
+
+
+def normalize_answer(text):
+    """客观题判分归一化：strip、NFKC、lower、压缩连续空白、去首尾标点。"""
+    s = unicodedata.normalize("NFKC", str(text or "")).strip().lower()
+    s = re.sub(r"\s+", " ", s).strip()
+    return s.strip(ANSWER_STRIP_PUNCT).strip()
+
+
+def is_objective(qtype):
+    return str(qtype or "") in OBJECTIVE_QTYPES
+
+
+def gen_assignment_code(conn):
+    """生成 6 位学生口令，冲突重试（唯一键兜底）。"""
+    for _ in range(30):
+        code = "".join(secrets.choice(ASSIGN_CODE_CHARS) for _ in range(6))
+        if not conn.execute("SELECT 1 FROM assignments WHERE code=?", (code,)).fetchone():
+            return code
+    raise ValueError("口令生成失败，请稍后重试")
+
+
+def load_assignment_question_rows(conn, tid, ids_json):
+    """按 question_ids_json 顺序取出题目行（跳过已删除的题目）。"""
+    try:
+        ids = json.loads(ids_json or "[]")
+    except Exception:
+        ids = []
+    if not isinstance(ids, list):
+        return []
+    out = []
+    for cid in ids:
+        r = conn.execute(
+            "SELECT * FROM questions WHERE teacher_id=? AND client_id=?", (tid, str(cid))
+        ).fetchone()
+        if r:
+            out.append(r)
+    return out
+
+
+def assignment_to_dict(row, question_count=None):
+    try:
+        ids = json.loads(row["question_ids_json"] or "[]")
+    except Exception:
+        ids = []
+    if question_count is None:
+        question_count = len(ids) if isinstance(ids, list) else 0
+    return {
+        "id": row["id"], "title": row["title"], "code": row["code"],
+        "status": row["status"], "question_count": question_count,
+        "created_at": row["created_at"], "updated_at": row["updated_at"],
+    }
+
+
 def now():
     return time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
 
@@ -623,6 +685,8 @@ class Handler(BaseHTTPRequestHandler):
         rel = unquote(path)
         if rel in ("/", "", "/index.html"):
             filename = HTML_FILE
+        elif rel in ("/student", "/student/"):
+            filename = os.path.join(APP_DIR, "student.html")
         elif rel.startswith("/api/"):
             self.send_error_json(404, "接口不存在")
             return
@@ -634,7 +698,10 @@ class Handler(BaseHTTPRequestHandler):
             base = os.path.basename(rel)
             filename = os.path.join(APP_DIR, base)
         if not os.path.isfile(filename):
-            self.send_error_json(404, "页面不存在")
+            if rel in ("/student", "/student/"):
+                self.send_error_json(404, "学生答题页尚未创建（student.html 不存在）")
+            else:
+                self.send_error_json(404, "页面不存在")
             return
         with open(filename, "rb") as f:
             body = f.read()
@@ -658,6 +725,24 @@ class Handler(BaseHTTPRequestHandler):
             return
         conn = db()
         try:
+            # 学生免登录：口令查询作业（置于教师鉴权之前，口令即凭证）
+            m_answer = re.match(r"^/api/answer/([A-Za-z0-9]+)$", path)
+            if m_answer:
+                code = m_answer.group(1).upper()
+                arow = conn.execute("SELECT * FROM assignments WHERE code=?", (code,)).fetchone()
+                if not arow:
+                    self.send_error_json(404, "作业不存在或口令有误")
+                    return
+                if arow["status"] != "open":
+                    self.send_error_json(400, "该作业已关闭，无法查看")
+                    return
+                try:
+                    ids = json.loads(arow["question_ids_json"] or "[]")
+                except Exception:
+                    ids = []
+                self.send_json(200, {"ok": True, "title": arow["title"],
+                                     "question_count": len(ids) if isinstance(ids, list) else 0})
+                return
             if path == "/api/me":
                 teacher = self.require_teacher(conn)
                 if not teacher:
@@ -918,6 +1003,57 @@ class Handler(BaseHTTPRequestHandler):
                     return
                 rows = conn.execute("SELECT * FROM teachers ORDER BY id").fetchall()
                 self.send_json(200, {"ok": True, "accounts": [account_to_dict(r) for r in rows]})
+            elif path == "/api/assignments":
+                rows = conn.execute(
+                    "SELECT * FROM assignments WHERE teacher_id=? ORDER BY id DESC", (tid,)
+                ).fetchall()
+                out = []
+                for a in rows:
+                    st = conn.execute(
+                        """SELECT COUNT(*) AS total_cnt,
+                                  COALESCE(SUM(CASE WHEN status='已提交' THEN 1 ELSE 0 END),0) AS submitted_cnt,
+                                  COALESCE(AVG(CASE WHEN status='已提交' THEN score ELSE NULL END),0) AS avg_score
+                           FROM assignment_students WHERE assignment_id=?""",
+                        (a["id"],),
+                    ).fetchone()
+                    d = assignment_to_dict(a)
+                    d["submitted_count"] = int(st["submitted_cnt"] or 0)
+                    d["total_count"] = int(st["total_cnt"] or 0)
+                    d["avg_score"] = round(float(st["avg_score"] or 0), 1)
+                    out.append(d)
+                self.send_json(200, {"ok": True, "assignments": out})
+            elif path == "/api/assignments/detail":
+                aid = int(parse_qs(parsed.query).get("id", [0])[0] or 0)
+                arow = conn.execute(
+                    "SELECT * FROM assignments WHERE id=? AND teacher_id=?", (aid, tid)
+                ).fetchone()
+                if not arow:
+                    self.send_error_json(404, "作业不存在")
+                    return
+                students = [{
+                    "student_name": r["student_name"], "status": r["status"],
+                    "score": r["score"], "total": r["total"], "submitted_at": r["submitted_at"],
+                } for r in conn.execute(
+                    "SELECT * FROM assignment_students WHERE assignment_id=? ORDER BY id", (aid,)
+                ).fetchall()]
+                agg = {}
+                for r in conn.execute(
+                    """SELECT question_id, COUNT(*) AS answered,
+                              COALESCE(SUM(is_correct),0) AS correct
+                       FROM answer_events WHERE assignment_id=? GROUP BY question_id""",
+                    (aid,),
+                ).fetchall():
+                    agg[r["question_id"]] = (int(r["answered"] or 0), int(r["correct"] or 0))
+                per_question = []
+                for q in load_assignment_question_rows(conn, tid, arow["question_ids_json"]):
+                    answered, correct = agg.get(q["id"], (0, 0))
+                    per_question.append({
+                        "client_id": q["client_id"], "stem": q["stem"], "qtype": q["qtype"],
+                        "answered": answered, "correct": correct,
+                        "correct_rate": round(correct / answered, 3) if answered else 0,
+                    })
+                self.send_json(200, {"ok": True, "assignment": assignment_to_dict(arow),
+                                     "students": students, "per_question": per_question})
             else:
                 self.send_error_json(404, "接口不存在")
         except Exception as e:
@@ -931,6 +1067,138 @@ class Handler(BaseHTTPRequestHandler):
         conn = db()
         try:
             data = self.read_json()
+            # 学生免登录：开始作答（口令即凭证，置于教师鉴权之前）
+            m_start = re.match(r"^/api/answer/([A-Za-z0-9]+)/start$", path)
+            if m_start:
+                code = m_start.group(1).upper()
+                name = str(data.get("name") or "").strip()[:128]
+                if not name:
+                    self.send_error_json(400, "请填写姓名")
+                    return
+                arow = conn.execute("SELECT * FROM assignments WHERE code=?", (code,)).fetchone()
+                if not arow:
+                    self.send_error_json(404, "作业不存在或口令有误")
+                    return
+                if arow["status"] != "open":
+                    self.send_error_json(400, "该作业已关闭，无法作答")
+                    return
+                aid, atid = arow["id"], arow["teacher_id"]
+                srow = conn.execute(
+                    "SELECT id FROM assignment_students WHERE assignment_id=? AND student_name=?",
+                    (aid, name),
+                ).fetchone()
+                if srow:
+                    # 同名重进：回到进行中，可继续作答 / 重新提交（旧明细在提交时覆盖）
+                    conn.execute(
+                        "UPDATE assignment_students SET status='进行中',score=0,total=0,submitted_at='',started_at=? WHERE id=?",
+                        (now(), srow["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO assignment_students(teacher_id,assignment_id,student_name,status,started_at) VALUES(?,?,?,'进行中',?)",
+                        (atid, aid, name, now()),
+                    )
+                conn.commit()
+                amap = load_question_assets_map(conn, atid)
+                questions = []
+                for q in load_assignment_question_rows(conn, atid, arow["question_ids_json"]):
+                    try:
+                        opts = json.loads(q["options_json"] or "[]")
+                    except Exception:
+                        opts = []
+                    if not isinstance(opts, list):
+                        opts = []
+                    # 公开形状：绝不返回 answer / analysis / level
+                    questions.append({
+                        "id": q["client_id"], "qtype": q["qtype"], "stem": q["stem"],
+                        "options": opts,
+                        "assets": [{"role": a["role"], "url": a["url"]} for a in amap.get(q["id"], [])],
+                    })
+                self.send_json(200, {"ok": True, "title": arow["title"], "name": name,
+                                     "questions": questions})
+                return
+            # 学生免登录：提交作业
+            m_submit = re.match(r"^/api/answer/([A-Za-z0-9]+)/submit$", path)
+            if m_submit:
+                code = m_submit.group(1).upper()
+                name = str(data.get("name") or "").strip()[:128]
+                if not name:
+                    self.send_error_json(400, "请填写姓名")
+                    return
+                arow = conn.execute("SELECT * FROM assignments WHERE code=?", (code,)).fetchone()
+                if not arow:
+                    self.send_error_json(404, "作业不存在或口令有误")
+                    return
+                if arow["status"] != "open":
+                    self.send_error_json(400, "该作业已关闭，无法提交")
+                    return
+                aid, atid = arow["id"], arow["teacher_id"]
+                raw_answers = data.get("answers") if isinstance(data.get("answers"), list) else []
+                answers_map = {}
+                for it in raw_answers:
+                    if isinstance(it, dict) and str(it.get("id") or "").strip():
+                        answers_map[str(it.get("id")).strip()] = it
+                qrows = load_assignment_question_rows(conn, atid, arow["question_ids_json"])
+                stamp = now()
+                events, results = [], []
+                score = 0
+                for q in qrows:
+                    it = answers_map.get(q["client_id"], {})
+                    raw = str(it.get("answer") or "")
+                    try:
+                        tsec = max(0, int(it.get("time_spent_sec") or 0))
+                    except Exception:
+                        tsec = 0
+                    objective = is_objective(q["qtype"])
+                    if objective:
+                        ok = 1 if (normalize_answer(raw) and
+                                   normalize_answer(raw) == normalize_answer(q["answer"])) else 0
+                        snapshot = raw
+                    else:
+                        # 主观题：不计入客观分，答案存快照并标「待批改」
+                        ok = 0
+                        snapshot = (raw + "\n【主观题·待老师批改】").strip()
+                    if ok:
+                        score += 1
+                    item = {
+                        "id": q["client_id"], "is_correct": bool(ok),
+                        "correct_answer": q["answer"], "analysis": q["analysis"],
+                        "your_answer": raw,
+                    }
+                    if not objective:
+                        item["note"] = SUBJECTIVE_NOTE
+                    results.append(item)
+                    events.append((atid, aid, name, q["id"], ok, snapshot[:60000], tsec, "assignment", stamp))
+                total = len(qrows)
+                # 重复提交：先删该生该作业旧明细再插入，覆盖更新
+                conn.execute("DELETE FROM answer_events WHERE assignment_id=? AND student_name=?", (aid, name))
+                if events:
+                    conn.executemany(
+                        """INSERT INTO answer_events(teacher_id,assignment_id,student_name,question_id,
+                           is_correct,answer_snapshot,time_spent_sec,answer_mode,created_at)
+                           VALUES(?,?,?,?,?,?,?,?,?)""",
+                        events,
+                    )
+                srow = conn.execute(
+                    "SELECT id FROM assignment_students WHERE assignment_id=? AND student_name=?",
+                    (aid, name),
+                ).fetchone()
+                if srow:
+                    conn.execute(
+                        "UPDATE assignment_students SET status='已提交',score=?,total=?,submitted_at=?,"
+                        "started_at=CASE WHEN started_at='' THEN ? ELSE started_at END WHERE id=?",
+                        (score, total, stamp, stamp, srow["id"]),
+                    )
+                else:
+                    conn.execute(
+                        "INSERT INTO assignment_students(teacher_id,assignment_id,student_name,status,score,total,started_at,submitted_at) "
+                        "VALUES(?,?,?,'已提交',?,?,?,?)",
+                        (atid, aid, name, score, total, stamp, stamp),
+                    )
+                conn.commit()
+                self.send_json(200, {"ok": True, "score": score, "total": total,
+                                     "total_questions": total, "results": results})
+                return
             if path == "/api/register":
                 self.send_error_json(403, "注册已关闭，请联系管理员开通账号")
                 return
@@ -1643,6 +1911,59 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {"ok": True})
                 return
 
+            if path == "/api/assignments":
+                title = str(data.get("title") or "").strip()[:255]
+                if not title:
+                    self.send_error_json(400, "请填写作业标题")
+                    return
+                ids_raw = data.get("question_ids")
+                if not isinstance(ids_raw, list) or not ids_raw:
+                    self.send_error_json(400, "请至少选择一道题目")
+                    return
+                qids = []
+                for x in ids_raw:
+                    cid = str(x or "").strip()
+                    if cid and cid not in qids:
+                        qids.append(cid)
+                if not qids:
+                    self.send_error_json(400, "请至少选择一道题目")
+                    return
+                for cid in qids:
+                    if not conn.execute(
+                        "SELECT 1 FROM questions WHERE teacher_id=? AND client_id=?", (tid, cid)
+                    ).fetchone():
+                        self.send_error_json(400, "题目 %s 不存在或不属于当前教师" % cid)
+                        return
+                code = gen_assignment_code(conn)
+                stamp2 = now()
+                cur = conn.execute(
+                    """INSERT INTO assignments(teacher_id,client_id,title,code,question_ids_json,status,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?,?,?)""",
+                    (tid, "", title, code, json.dumps(qids, ensure_ascii=False), "open", stamp2, stamp2),
+                )
+                conn.commit()
+                self.send_json(200, {"ok": True, "assignment": {
+                    "id": cur.lastrowid, "title": title, "code": code,
+                    "question_count": len(qids), "created_at": stamp2}})
+                return
+
+            if path == "/api/assignments/set-status":
+                aid = int(data.get("id") or 0)
+                status = str(data.get("status") or "")
+                if status not in ("open", "closed"):
+                    self.send_error_json(400, "状态只能是 open 或 closed")
+                    return
+                arow = conn.execute(
+                    "SELECT id FROM assignments WHERE id=? AND teacher_id=?", (aid, tid)
+                ).fetchone()
+                if not arow:
+                    self.send_error_json(404, "作业不存在")
+                    return
+                conn.execute("UPDATE assignments SET status=?, updated_at=? WHERE id=?", (status, now(), aid))
+                conn.commit()
+                self.send_json(200, {"ok": True, "id": aid, "status": status})
+                return
+
             self.send_error_json(404, "接口不存在")
         except ValueError as e:
             self.send_error_json(400, str(e))
@@ -1737,6 +2058,19 @@ class Handler(BaseHTTPRequestHandler):
                         os.remove(fp)
                     conn.execute("DELETE FROM materials WHERE teacher_id=? AND id=?", (tid, mid))
                     conn.commit()
+                self.send_json(200, {"ok": True})
+            elif path == "/api/assignments":
+                aid = int(q.get("id", [0])[0] or 0)
+                arow = conn.execute(
+                    "SELECT id FROM assignments WHERE id=? AND teacher_id=?", (aid, tid)
+                ).fetchone()
+                if not arow:
+                    self.send_error_json(404, "作业不存在")
+                    return
+                # 学生明细靠外键 CASCADE；answer_events.assignment_id 无外键，手动删
+                conn.execute("DELETE FROM answer_events WHERE assignment_id=?", (aid,))
+                conn.execute("DELETE FROM assignments WHERE id=?", (aid,))
+                conn.commit()
                 self.send_json(200, {"ok": True})
             else:
                 self.send_error_json(404, "接口不存在")
