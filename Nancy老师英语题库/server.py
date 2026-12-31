@@ -788,41 +788,45 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {"ok": True, "title": arow["title"],
                                      "question_count": len(ids) if isinstance(ids, list) else 0})
                 return
-            if path == "/api/me":
-                teacher = self.require_teacher(conn)
-                if not teacher:
-                    return
-                qn = conn.execute("SELECT COUNT(*) FROM questions WHERE teacher_id=?", (teacher["id"],)).fetchone()[0]
-                sn = conn.execute("SELECT COUNT(*) FROM students WHERE teacher_id=?", (teacher["id"],)).fetchone()[0]
-                me = public_teacher(teacher)
-                me["question_count"] = qn
-                me["student_count"] = sn
-                self.send_json(200, {"ok": True, "user": me, "auto_admin": AUTO_ADMIN})
-                return
-            teacher = self.require_teacher(conn)
-            if not teacher:
-                return
-            tid = teacher["id"]
-            if path == "/api/questions":
-                rows = conn.execute("SELECT * FROM questions WHERE teacher_id=? ORDER BY created_at DESC", (tid,)).fetchall()
-                meta = load_question_meta(conn, tid)
-                amap = load_question_assets_map(conn, tid)
-                out = []
-                for r in rows:
-                    d = question_to_dict(r)
-                    m = meta.get(r["id"], {})
-                    d["grades"] = m.get("grades", [])
-                    d["regions"] = m.get("regions", [])
-                    d["textbook"] = m.get("textbook")
-                    d["assets"] = amap.get(r["id"], [])
-                    out.append(d)
-                self.send_json(200, {"ok": True, "questions": out})
-            elif path == "/api/assets/file":
-                # 媒体文件流：校验归属 → Range 断点续传 → 访问时间刷新
-                aid = int(parse_qs(parsed.query).get("id", [0])[0] or 0)
-                arow = conn.execute("SELECT * FROM assets WHERE teacher_id=? AND id=?", (tid, aid)).fetchone()
+            if path == "/api/assets/file":
+                # 媒体文件流：登录教师按归属放行；无会话时凭「有效作业口令」只读放行
+                # 作业内媒体（学生端 /student 听力音频场景，AUTO_ADMIN=0 公网部署必需）
+                qsp = parse_qs(parsed.query)
+                aid = int(qsp.get("id", [0])[0] or 0)
+                arow = None
+                teacher0 = self.current_teacher(conn)
+                if teacher0:
+                    arow = conn.execute(
+                        "SELECT * FROM assets WHERE teacher_id=? AND id=?", (teacher0["id"], aid)
+                    ).fetchone()
+                else:
+                    code0 = str(qsp.get("code", [""])[0] or "").strip()
+                    if code0:
+                        ass0 = conn.execute(
+                            "SELECT * FROM assignments WHERE code=? AND status='open'", (code0,)
+                        ).fetchone()
+                        if ass0:
+                            try:
+                                qids0 = json.loads(ass0["question_ids_json"] or "[]")
+                            except Exception:
+                                qids0 = []
+                            if qids0:
+                                marks0 = ",".join("?" for _ in qids0)
+                                irows0 = conn.execute(
+                                    "SELECT id FROM questions WHERE teacher_id=? AND client_id IN (%s)" % marks0,
+                                    [ass0["teacher_id"]] + qids0,
+                                ).fetchall()
+                                iid0 = [r["id"] for r in irows0]
+                                if iid0:
+                                    marks1 = ",".join("?" for _ in iid0)
+                                    arow = conn.execute(
+                                        "SELECT * FROM assets WHERE id=? AND EXISTS ("
+                                        "SELECT 1 FROM question_assets qa WHERE qa.asset_id=assets.id "
+                                        "AND qa.question_id IN (%s))" % marks1,
+                                        [aid] + iid0,
+                                    ).fetchone()
                 if not arow:
-                    self.send_error_json(404, "媒体资产不存在")
+                    self.send_error_json(404, "媒体资产不存在或无权访问")
                     return
                 fp = media_store.local_abs_path(arow)
                 if not os.path.isfile(fp):
@@ -858,6 +862,36 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
+
+            if path == "/api/me":
+                teacher = self.require_teacher(conn)
+                if not teacher:
+                    return
+                qn = conn.execute("SELECT COUNT(*) FROM questions WHERE teacher_id=?", (teacher["id"],)).fetchone()[0]
+                sn = conn.execute("SELECT COUNT(*) FROM students WHERE teacher_id=?", (teacher["id"],)).fetchone()[0]
+                me = public_teacher(teacher)
+                me["question_count"] = qn
+                me["student_count"] = sn
+                self.send_json(200, {"ok": True, "user": me, "auto_admin": AUTO_ADMIN})
+                return
+            teacher = self.require_teacher(conn)
+            if not teacher:
+                return
+            tid = teacher["id"]
+            if path == "/api/questions":
+                rows = conn.execute("SELECT * FROM questions WHERE teacher_id=? ORDER BY created_at DESC", (tid,)).fetchall()
+                meta = load_question_meta(conn, tid)
+                amap = load_question_assets_map(conn, tid)
+                out = []
+                for r in rows:
+                    d = question_to_dict(r)
+                    m = meta.get(r["id"], {})
+                    d["grades"] = m.get("grades", [])
+                    d["regions"] = m.get("regions", [])
+                    d["textbook"] = m.get("textbook")
+                    d["assets"] = amap.get(r["id"], [])
+                    out.append(d)
+                self.send_json(200, {"ok": True, "questions": out})
             elif path == "/api/export/questions":
                 # 题库 CSV 导出（UTF-8 with BOM，Excel 直开不乱码）
                 rows = conn.execute("SELECT * FROM questions WHERE teacher_id=? ORDER BY id", (tid,)).fetchall()

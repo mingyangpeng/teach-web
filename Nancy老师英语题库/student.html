@@ -511,16 +511,18 @@
       var assets = q.assets || [];
       assets.forEach(function (a) {
         if (!a || !a.url) { return; }
+        // 无教师会话时凭作业口令取媒体（AUTO_ADMIN=0 公网部署必需）
+        var mediaUrl = a.url + (state.code ? (a.url.indexOf('?') >= 0 ? '&' : '?') + 'code=' + encodeURIComponent(state.code) : '');
         if (a.role === 'stem_image') {
           var img = document.createElement('img');
           img.className = 'q-image';
-          img.src = a.url;
+          img.src = mediaUrl;
           img.alt = '题目图片';
           card.appendChild(img);
         } else if (a.role === 'stem_audio' || a.role === 'passage_audio') {
           var audio = document.createElement('audio');
           audio.className = 'q-audio';
-          audio.src = a.url;
+          audio.src = mediaUrl;
           audio.controls = true;
           audio.preload = 'none';
           card.appendChild(audio);
