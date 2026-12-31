@@ -488,6 +488,66 @@ def load_question_assets_map(conn, tid):
     return mapping
 
 
+# ---------- 学生自主学习播放器（course） ----------
+
+# 自主学习场景支持在线解析的资料扩展名（doc_tools 预览能力子集）
+COURSE_DOC_EXTS = {".doc", ".docx", ".pdf", ".txt"}
+
+
+def course_doc_row(conn, mid):
+    """按 id 取资料行（自主学习免登录，不限教师），不存在返回 None。"""
+    return conn.execute("SELECT * FROM materials WHERE id=?", (mid,)).fetchone()
+
+
+def course_doc_payload(row):
+    """materials 行 → /api/course/doc 响应体（与 /api/preview 同源解析）。"""
+    fp = os.path.join(UPLOAD_DIR, row["stored_name"])
+    info = doc_tools.preview_file(fp, row["name"])
+    return {
+        "ok": True, "name": row["name"],
+        "html": info.get("html", ""), "text": info.get("text", ""),
+        "kind": info.get("kind", ""), "scanned": bool(info.get("scanned")),
+        "message": info.get("message", ""),
+    }
+
+
+def course_paper_payload(conn, bundle):
+    """paper_bundles 行 → /api/course/paper 响应体（自主学习含 answer/analysis）。"""
+    items = conn.execute(
+        """SELECT q.*, pi.order_no FROM paper_items pi
+           JOIN questions q ON q.id=pi.question_id
+           WHERE pi.bundle_id=? ORDER BY pi.order_no, pi.id""",
+        (bundle["id"],),
+    ).fetchall()
+    amap = load_question_assets_map(conn, bundle["teacher_id"])
+    questions = []
+    for q in items:
+        try:
+            opts = json.loads(q["options_json"] or "[]")
+        except Exception:
+            opts = []
+        if not isinstance(opts, list):
+            opts = []
+        questions.append({
+            "id": q["client_id"], "qtype": q["qtype"], "stem": q["stem"],
+            "options": opts, "answer": q["answer"], "analysis": q["analysis"],
+            "assets": [{"role": a["role"], "url": a["url"]} for a in amap.get(q["id"], [])],
+        })
+    return {
+        "ok": True, "id": bundle["id"], "title": bundle["title"],
+        "questions": questions,
+    }
+
+
+def course_progress_teacher_id(conn, kind, ref_id):
+    """按 kind/ref_id 反查归属教师（进度行挂到资料/组卷方案的所有者下）。"""
+    if kind == "doc":
+        row = conn.execute("SELECT teacher_id FROM materials WHERE id=?", (ref_id,)).fetchone()
+    else:
+        row = conn.execute("SELECT teacher_id FROM paper_bundles WHERE id=?", (ref_id,)).fetchone()
+    return row["teacher_id"] if row else 0
+
+
 def sync_question_assets(conn, tid, qid, items):
     """题目资产关联同步：校验归属与 role/kind 合法性后删旧插新（调用方同一事务内）。
 
@@ -732,6 +792,8 @@ class Handler(BaseHTTPRequestHandler):
             filename = HTML_FILE
         elif rel in ("/student", "/student/"):
             filename = os.path.join(APP_DIR, "student.html")
+        elif rel in ("/course", "/course/"):
+            filename = os.path.join(APP_DIR, "course.html")
         elif rel.startswith("/api/"):
             self.send_error_json(404, "接口不存在")
             return
@@ -745,6 +807,8 @@ class Handler(BaseHTTPRequestHandler):
         if not os.path.isfile(filename):
             if rel in ("/student", "/student/"):
                 self.send_error_json(404, "学生答题页尚未创建（student.html 不存在）")
+            elif rel in ("/course", "/course/"):
+                self.send_error_json(404, "学生自主学习页尚未创建（course.html 不存在）")
             else:
                 self.send_error_json(404, "页面不存在")
             return
@@ -862,6 +926,75 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_header("Cache-Control", "no-store")
                 self.end_headers()
                 self.wfile.write(body)
+
+            # ---------- 学生免登录：自主学习播放器（只读 + 写自己的进度） ----------
+            if path == "/api/course/list":
+                mrows = conn.execute(
+                    "SELECT * FROM materials ORDER BY created_at DESC, id DESC"
+                ).fetchall()
+                docs = []
+                for r in mrows:
+                    if doc_tools.ext_of(r["name"]) not in COURSE_DOC_EXTS:
+                        continue
+                    docs.append({
+                        "id": r["id"], "name": r["name"],
+                        "kind": doc_tools.kind_of(r["name"], r["mime"]),
+                        "size": int(r["size"] or 0),
+                        "updated_at": r["updated_at"] or r["created_at"],
+                    })
+                brows = conn.execute(
+                    "SELECT * FROM paper_bundles ORDER BY updated_at DESC, id DESC"
+                ).fetchall()
+                papers = []
+                for b in brows:
+                    cnt = conn.execute(
+                        "SELECT COUNT(*) FROM paper_items WHERE bundle_id=?", (b["id"],)
+                    ).fetchone()[0]
+                    papers.append({
+                        "id": b["id"], "title": b["title"],
+                        "question_count": int(cnt or 0),
+                        "updated_at": b["updated_at"] or b["created_at"],
+                    })
+                self.send_json(200, {"ok": True, "docs": docs, "papers": papers})
+                return
+            if path == "/api/course/doc":
+                mid = int(parse_qs(parsed.query).get("id", [0])[0] or 0)
+                row = course_doc_row(conn, mid)
+                if not row:
+                    self.send_error_json(404, "资料不存在")
+                    return
+                if doc_tools.ext_of(row["name"]) not in COURSE_DOC_EXTS:
+                    self.send_error_json(400, "该资料格式不支持自主学习播放")
+                    return
+                self.send_json(200, course_doc_payload(row))
+                return
+            if path == "/api/course/paper":
+                bid = int(parse_qs(parsed.query).get("id", [0])[0] or 0)
+                bundle = conn.execute("SELECT * FROM paper_bundles WHERE id=?", (bid,)).fetchone()
+                if not bundle:
+                    self.send_error_json(404, "组卷方案不存在")
+                    return
+                self.send_json(200, course_paper_payload(conn, bundle))
+                return
+            if path == "/api/course/progress":
+                q = parse_qs(parsed.query)
+                kind = str(q.get("kind", [""])[0] or "").strip()
+                ref_id = int(q.get("ref_id", ["0"])[0] or 0)
+                grade = str(q.get("grade", [""])[0] or "").strip()[:64]
+                name = str(q.get("name", [""])[0] or "").strip()[:128]
+                if kind not in ("doc", "paper") or ref_id <= 0 or not name:
+                    self.send_error_json(400, "参数不完整：需要 kind(doc/paper)、ref_id、name")
+                    return
+                row = conn.execute(
+                    "SELECT pos, updated_at FROM course_progress WHERE kind=? AND ref_id=? AND grade=? AND student_name=?",
+                    (kind, ref_id, grade, name),
+                ).fetchone()
+                self.send_json(200, {
+                    "ok": True,
+                    "pos": row["pos"] if row else "0",
+                    "updated_at": row["updated_at"] if row else "",
+                })
+                return
 
             if path == "/api/me":
                 teacher = self.require_teacher(conn)
@@ -1364,6 +1497,30 @@ class Handler(BaseHTTPRequestHandler):
         conn = db()
         try:
             data = self.read_json()
+            # 学生免登录：保存自主学习进度（唯一键 upsert，只写自己的进度）
+            if path == "/api/course/progress":
+                kind = str(data.get("kind") or "").strip()
+                ref_id = int(data.get("ref_id") or 0)
+                grade = str(data.get("grade") or "").strip()[:64]
+                name = str(data.get("name") or "").strip()[:128]
+                pos = str(data.get("pos") if data.get("pos") is not None else "0").strip()[:64] or "0"
+                if kind not in ("doc", "paper") or ref_id <= 0 or not name:
+                    self.send_error_json(400, "参数不完整：需要 kind(doc/paper)、ref_id、name")
+                    return
+                tid0 = course_progress_teacher_id(conn, kind, ref_id)
+                if not tid0:
+                    self.send_error_json(404, "进度目标（资料/组卷方案）不存在")
+                    return
+                conn.execute(
+                    """INSERT INTO course_progress(teacher_id,kind,ref_id,grade,student_name,pos,updated_at)
+                       VALUES(?,?,?,?,?,?,?)
+                       ON DUPLICATE KEY UPDATE teacher_id=VALUES(teacher_id), pos=VALUES(pos), updated_at=VALUES(updated_at)""",
+                    (tid0, kind, ref_id, grade, name, pos, now()),
+                )
+                conn.commit()
+                self.send_json(200, {"ok": True, "kind": kind, "ref_id": ref_id,
+                                     "grade": grade, "name": name, "pos": pos})
+                return
             # 学生免登录：开始作答（口令即凭证，置于教师鉴权之前）
             m_start = re.match(r"^/api/answer/([A-Za-z0-9]+)/start$", path)
             if m_start:

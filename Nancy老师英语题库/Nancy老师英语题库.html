@@ -532,6 +532,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
         <button id="btnFile" class="btn btn-primary btn-secondary">📎 导入文件</button>
         <button id="btnImport" class="btn btn-light">导入备份</button>
         <button id="btnExportCsv" class="btn btn-light" title="导出全部题目为 CSV 文件（服务器生成）">⬇ 导出 CSV</button>
+        <button id="bankTeach" class="btn btn-light" title="把当前筛选出的题目带入上课模式">🖥 上课模式</button>
         <button id="btnClear" class="btn btn-danger">清空题库</button>
         <input type="file" id="fileImport" accept="application/json,.csv,.txt" hidden>
       </div>
@@ -572,6 +573,7 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
         <div class="bk-tgroup">
           <button id="bkAddFiltered" class="btn btn-light btn-sm">＋ 把当前筛选结果全部入篮</button>
           <button id="bkAutoPick" class="btn btn-light btn-sm" title="按知识点、题型数量、难度、年级自动抽题组卷">🎲 智能选题</button>
+          <button id="bkTeach" class="btn btn-light btn-sm" title="把组卷篮里的题目带入上课模式">🖥 上课模式</button>
         </div>
         <span class="bk-tsep" aria-hidden="true"></span>
         <div class="bk-tgroup">
@@ -1520,6 +1522,12 @@ function toast(msg){ const t=$("#toast"); t.textContent=msg; t.hidden=false; cle
 function fullGrade(stage, grade){ return stage && grade ? stage+" · "+grade : (stage||grade||""); }
 function splitGrade(g){ if(!g) return {stage:"",name:""}; const i=g.indexOf(" · "); return i>=0?{stage:g.slice(0,i),name:g.slice(i+3)}:{stage:g,name:""}; }
 function stemKey(s){ return String(s||"").toLowerCase().replace(/[\s\p{P}\p{S}]/gu,""); }
+function openTeach(ids){
+  const list=(ids&&ids.length?ids:[]).map(x=>String(x));
+  if(!list.length){ toast("请先在组卷篮加入题目或筛选出题目"); return; }
+  try{ localStorage.setItem("teach_ids", JSON.stringify(list)); }catch(e){}
+  window.open("/teach", "_blank");
+}
 
 /* ============ 数据库 API（会话使用 HttpOnly Cookie，页面不再存任何业务数据） ============ */
 async function api(path, opts={}){
@@ -3071,6 +3079,7 @@ $("#btnExportCsv").onclick=()=>{
   document.body.appendChild(a); a.click(); a.remove();
   toast("已请求导出 CSV，浏览器开始下载");
 };
+$("#bankTeach").onclick=()=>openTeach(filteredQuestions().map(q=>q.id));
 // CSV 解析（支持带 BOM、引号转义、字段内换行）
 function parseCSV(text){
   text=text.replace(/^\uFEFF/,"");
@@ -3852,6 +3861,7 @@ $("#bkAddFiltered").onclick=()=>{
   list.forEach(q=>{ basketIds.add(q.id); basket.push({id:q.id,score:sc}); });
   renderBasket(); renderBank(); toast("已加入 "+list.length+" 题");
 };
+$("#bkTeach").onclick=()=>openTeach(basket.map(b=>b.id));
 
 /* ============ 智能选题：按知识点/难度/学段 + 题型配额随机抽题入篮 ============ */
 const apKpSel=new Set(), apDiffSel=new Set();

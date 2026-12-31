@@ -464,6 +464,20 @@ MYSQL_SCHEMA = [
         KEY idx_ae_question (teacher_id, question_id, is_correct),
         CONSTRAINT fk_ae_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+    # 学生自主学习进度：文档=滚动百分比(0-100)，题目课件=页码索引；唯一键防重，upsert 覆盖
+    """CREATE TABLE IF NOT EXISTS course_progress (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        teacher_id INT NOT NULL,
+        kind ENUM('doc','paper') NOT NULL,
+        ref_id INT NOT NULL,
+        grade VARCHAR(64) NOT NULL DEFAULT '',
+        student_name VARCHAR(128) NOT NULL,
+        pos VARCHAR(64) NOT NULL DEFAULT '0',
+        updated_at VARCHAR(32) NOT NULL DEFAULT '',
+        UNIQUE KEY uq_cp (kind, ref_id, grade, student_name),
+        KEY idx_cp_student (teacher_id, grade, student_name),
+        CONSTRAINT fk_cp_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
 ]
 
 
