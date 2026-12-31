@@ -875,6 +875,10 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
     <div class="modal-header"><h2>🎲 智能选题 · 自动组卷</h2><button class="icon-btn" data-close-ap>×</button></div>
     <div class="modal-body">
       <div class="hint" style="margin-bottom:10px">设定知识点和各题型的数量，系统从题库随机抽题组卷。命中不足时会提示，可先补题再来。</div>
+      <div style="display:flex;gap:8px;align-items:center;margin-bottom:10px">
+        <select id="apTplSel" style="flex:1"><option value="">📋 从模板加载…（选择模板）</option></select>
+        <button type="button" id="apTplDel" class="btn btn-light btn-sm" hidden>🗑 删除模板</button>
+      </div>
       <div class="form-grid">
         <div class="fld full"><label>知识点（可多选，留空=不限）</label>
           <input id="apKpSearch" placeholder="🔍 搜索知识点">
@@ -890,10 +894,16 @@ details.format pre{background:#fff;border:1px solid var(--line);border-radius:8p
           <button type="button" id="apAddQuota" class="btn btn-light btn-sm" style="margin-top:6px">＋ 添加题型</button>
         </div>
       </div>
+      <div id="apTplNameRow" style="display:none;gap:8px;align-items:center;margin-top:12px">
+        <input id="apTplName" placeholder="模板名称" style="flex:1">
+        <button type="button" id="apTplSaveOk" class="btn btn-primary btn-sm">保存</button>
+        <button type="button" id="apTplCancel" class="btn btn-light btn-sm">取消</button>
+      </div>
       <div id="apResult" style="margin-top:12px"></div>
     </div>
     <div class="modal-footer">
       <button type="button" class="btn btn-light" data-close-ap>取消</button>
+      <button type="button" id="apSaveTpl" class="btn btn-light">💾 存为模板</button>
       <button type="button" id="apRun" class="btn btn-light">🎲 生成选题</button>
       <button type="button" id="apToBasket" class="btn btn-primary" disabled>全部加入组卷篮</button>
     </div>
@@ -3269,24 +3279,58 @@ function masteryData(){
     rate:v.attempts?1-v.wrongs/v.attempts:1
   }));
 }
-function renderMastery(){
+async function renderMastery(){
   const box=$("#masteryBox");
   if(!box) return;
   const graded=allRecords.filter(r=>r.status!=="未判分");
-  if(!graded.length){
+  let remote=null;
+  try{ remote=await api("/api/mastery"); }catch(e){}
+  const remoteKps=(remote&&Array.isArray(remote.kps))?remote.kps:[];
+  if(!graded.length&&!remoteKps.length){
     box.innerHTML='<div class="empty"><h3>还没有判分过的练习</h3><p>学生完成组卷练习并判分后，这里会按知识点统计答对率，帮您找到薄弱知识点</p></div>';
     return;
   }
-  const data=masteryData().sort((a,b)=>a.rate-b.rate);
-  box.innerHTML=data.map(d=>{
+  /* 合并：远端（作业明细聚合）为主，本地（练习记录）补充远端没有的知识点 */
+  const local=masteryData();
+  const seen=new Set(remoteKps.map(d=>d.name));
+  const merged=[
+    ...remoteKps.map(d=>({name:d.name,attempts:d.attempts||0,rate:d.attempts?(d.rate??0):1,src:"作业明细"})),
+    ...local.filter(d=>!seen.has(d.name)).map(d=>({name:d.name,attempts:d.attempts,rate:d.rate,src:"练习记录"}))
+  ].sort((a,b)=>a.rate-b.rate);
+  const sm=(remote&&remote.summary)||{};
+  const weak=(((remote&&remote.students)||[]).slice())
+    .sort((a,b)=>(a.rate??1)-(b.rate??1)).slice(0,10);
+  let html="";
+  if(sm.total_events||sm.total_students){
+    html+=`<div class="stat" style="margin-bottom:10px">📊 汇总：总答题 <b>${sm.total_events||0}</b> 次 · 涉及学生 <b>${sm.total_students||0}</b> 人 · 整体正确率 <b class="mst-${(sm.overall_rate??0)>=0.8?"ok":(sm.overall_rate??0)>=0.6?"mid":"low"}">${Math.round((sm.overall_rate||0)*100)}%</b></div>`;
+  }
+  html+=merged.map(d=>{
     const pct=Math.round(d.rate*100);
     const cls=d.rate>=0.8?"ok":d.rate>=0.6?"mid":"low";
     return `<div class="mst-row" data-kp="${esc(d.name)}" title="点击去题库按该知识点筛选出题">
       <div class="mst-name">${esc(d.name)}</div>
       <div class="mst-bar"><i class="${cls}" style="width:${pct}%"></i></div>
-      <div class="mst-num"><b class="mst-${cls}">${pct}%</b> · ${d.attempts} 次作答 · 错 ${d.wrongs} 次</div>
+      <div class="mst-num"><b class="mst-${cls}">${pct}%</b> · ${d.attempts} 次作答 · 来源：${d.src}</div>
     </div>`;
   }).join("");
+  if(weak.length){
+    html+=`<div style="margin-top:16px"><div style="font-size:14px;font-weight:700;color:var(--ink)">🧑‍🎓 学生薄弱榜（按正确率升序 · 前 ${weak.length} 名）</div>
+      <table style="width:100%;border-collapse:collapse;margin-top:8px;font-size:13px">
+        <thead><tr style="color:var(--mut);text-align:left">
+          <th style="padding:6px 10px;border-bottom:1px solid var(--line)">姓名</th>
+          <th style="padding:6px 10px;border-bottom:1px solid var(--line)">答题数</th>
+          <th style="padding:6px 10px;border-bottom:1px solid var(--line)">正确率</th>
+        </tr></thead>
+        <tbody>${weak.map(s=>{
+          const rate=s.rate??1, pct=Math.round(rate*100);
+          const cls=rate>=0.8?"ok":rate>=0.6?"mid":"low";
+          return `<tr><td style="padding:6px 10px;border-bottom:1px solid var(--line);font-weight:600">${esc(s.name)}</td>
+            <td style="padding:6px 10px;border-bottom:1px solid var(--line)">${s.attempts||0}</td>
+            <td style="padding:6px 10px;border-bottom:1px solid var(--line)"><b class="mst-${cls}">${pct}%</b></td></tr>`;
+        }).join("")}</tbody>
+      </table></div>`;
+  }
+  box.innerHTML=html;
   box.querySelectorAll(".mst-row").forEach(el=>el.onclick=()=>{
     $("#fKey").value=el.dataset.kp;
     $$(".tab").find(t=>t.dataset.view==="bank")?.click();
@@ -3685,6 +3729,7 @@ function apOpen(){
   $("#apStage").innerHTML='<option value="">全部学段</option>'+Object.keys(STAGES).map(s=>`<option>${s}</option>`).join("");
   if(!$("#apQuotaRows").children.length) $("#apQuotaRows").appendChild(apQuotaRow("选择题",5));
   apPicked=[]; $("#apResult").innerHTML=""; $("#apToBasket").disabled=true;
+  apFetchTemplates();
   $("#autoPickModal").hidden=false;
 }
 function apClose(){ $("#autoPickModal").hidden=true; }
@@ -3742,6 +3787,89 @@ $("#apToBasket").onclick=()=>{
   toast("智能选题：已加入 "+added.length+" 题");
 };
 $("#apAddQuota").onclick=()=>$("#apQuotaRows").appendChild(apQuotaRow("选择题",5));
+
+/* ---- 智能选题：模板保存 / 加载 / 删除 ---- */
+let apTemplates=[];
+async function apFetchTemplates(){
+  try{ const d=await api("/api/paper-templates"); apTemplates=d.templates||[]; }
+  catch(e){ apTemplates=[]; }
+  apRenderTplSel();
+}
+function apRenderTplSel(){
+  const sel=$("#apTplSel"), cur=sel.value;
+  sel.innerHTML='<option value="">📋 从模板加载…（选择模板）</option>'
+    +apTemplates.map(t=>`<option value="${esc(t.id)}">${esc(t.name)}</option>`).join("");
+  if([...sel.options].some(o=>o.value===cur)) sel.value=cur;
+  $("#apTplDel").hidden=!cur;
+}
+function apRulesFromModal(){
+  return {
+    kps:[...apKpSel],
+    kp_mode:$("#apKpMode").value,
+    kp_child:$("#apKpChild").value==="1",
+    stage:$("#apStage").value,
+    grade:$("#apGrade").value,
+    diffs:[...apDiffSel],
+    quotas:[...$("#apQuotaRows").children].map(row=>({
+      qtype:row.querySelector(".apType").value,
+      count:Math.max(1,parseInt(row.querySelector(".apNum").value||1,10))
+    }))
+  };
+}
+function apApplyRules(rules){
+  rules=rules||{};
+  apKpSel.clear(); (rules.kps||[]).forEach(k=>apKpSel.add(String(k)));
+  $("#apKpSearch").value=""; apRenderKp();
+  $("#apKpMode").value=rules.kp_mode==="and"?"and":"or";
+  $("#apKpChild").value=rules.kp_child?"1":"";
+  apDiffSel.clear(); (rules.diffs||[]).forEach(d=>apDiffSel.add(d));
+  $("#apDiffBoxes").innerHTML=DIFFS.map(d=>`<label><input type="checkbox" value="${d}" ${apDiffSel.has(d)?"checked":""}> ${d}</label>`).join("");
+  $("#apDiffBoxes").querySelectorAll("input").forEach(inp=>inp.onchange=()=>{
+    if(inp.checked) apDiffSel.add(inp.value); else apDiffSel.delete(inp.value);
+  });
+  const stage=rules.stage||"";
+  $("#apStage").innerHTML='<option value="">全部学段</option>'+Object.keys(STAGES).map(s=>`<option>${s}</option>`).join("");
+  $("#apStage").value=stage;
+  $("#apGrade").innerHTML='<option value="">全部年级</option>'+(STAGES[stage]||[]).map(g=>`<option>${g}</option>`).join("");
+  $("#apGrade").value=rules.grade||"";
+  const quotas=(rules.quotas&&rules.quotas.length)?rules.quotas:[{qtype:"选择题",count:5}];
+  const rowsBox=$("#apQuotaRows"); rowsBox.innerHTML="";
+  quotas.forEach(x=>rowsBox.appendChild(apQuotaRow(x.qtype,x.count)));
+  apPicked=[]; $("#apResult").innerHTML=""; $("#apToBasket").disabled=true;
+}
+$("#apTplSel").onchange=()=>{
+  const t=apTemplates.find(x=>String(x.id)===$("#apTplSel").value);
+  $("#apTplDel").hidden=!t;
+  if(t){ apApplyRules(t.rules||{}); toast("已加载模板「"+t.name+"」"); }
+};
+$("#apTplDel").onclick=async()=>{
+  const t=apTemplates.find(x=>String(x.id)===$("#apTplSel").value);
+  if(!t) return;
+  if(!confirm("确定删除模板「"+t.name+"」？")) return;
+  try{
+    await api("/api/paper-templates?id="+t.id,{method:"DELETE"});
+    toast("模板已删除");
+    $("#apTplSel").value=""; $("#apTplDel").hidden=true;
+    apFetchTemplates();
+  }catch(e){ toast(e.message); }
+};
+$("#apSaveTpl").onclick=()=>{
+  $("#apTplNameRow").style.display="flex";
+  $("#apTplName").value="模板 "+(apTemplates.length+1);
+  $("#apTplName").focus();
+};
+$("#apTplSaveOk").onclick=async()=>{
+  const name=($("#apTplName").value||"").trim()||("模板 "+(apTemplates.length+1));
+  const rules=apRulesFromModal();
+  try{
+    const d=await api("/api/paper-templates",{method:"POST",body:{name,stage:rules.stage,rules}});
+    if(d&&d.template) apTemplates.push(d.template); else await apFetchTemplates();
+    apRenderTplSel();
+    $("#apTplNameRow").style.display="none";
+    toast("已保存模板「"+name+"」");
+  }catch(e){ toast(e.message); }
+};
+$("#apTplCancel").onclick=()=>{ $("#apTplNameRow").style.display="none"; };
 $("#bkAutoPick").onclick=apOpen;
 $("#apKpSearch").oninput=apRenderKp;
 $("#apStage").onchange=()=>{
@@ -3931,7 +4059,7 @@ $$(".tab").forEach(t=>t.onclick=()=>{
   $$(".tab").forEach(x=>x.classList.remove("active")); t.classList.add("active");
   $$(".view").forEach(v=>v.classList.remove("active"));
   $("#view-"+t.dataset.view).classList.add("active");
-  if(t.dataset.view==="stats"){ renderStats(); fetchRecords(); }
+  if(t.dataset.view==="stats"){ renderStats(); fetchRecords(); renderMastery(); }
   if(t.dataset.view==="category") renderCategory();
   if(t.dataset.view==="materials") fetchMaterials();
   if(t.dataset.view==="kp"){ fillKpFilterSelects(); fetchKp(); }

@@ -436,6 +436,18 @@ MYSQL_SCHEMA = [
         CONSTRAINT fk_as_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE,
         CONSTRAINT fk_as_assign FOREIGN KEY (assignment_id) REFERENCES assignments(id) ON DELETE CASCADE
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
+    # 配卷模板（M3）：rules_json 存原始 dict JSON，同名允许（不强制唯一）
+    """CREATE TABLE IF NOT EXISTS paper_templates (
+        id INT AUTO_INCREMENT PRIMARY KEY,
+        teacher_id INT NOT NULL,
+        name VARCHAR(128) NOT NULL,
+        stage VARCHAR(64) NOT NULL DEFAULT '',
+        rules_json LONGTEXT NOT NULL,
+        created_at VARCHAR(32) NOT NULL DEFAULT '',
+        updated_at VARCHAR(32) NOT NULL DEFAULT '',
+        KEY idx_pt_teacher (teacher_id),
+        CONSTRAINT fk_pt_teacher FOREIGN KEY (teacher_id) REFERENCES teachers(id) ON DELETE CASCADE
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci""",
     # assignment_id 不加外键（便于按作业聚合），删除作业时由服务层手动清理
     """CREATE TABLE IF NOT EXISTS answer_events (
         id BIGINT AUTO_INCREMENT PRIMARY KEY,

@@ -1054,6 +1054,67 @@ class Handler(BaseHTTPRequestHandler):
                     })
                 self.send_json(200, {"ok": True, "assignment": assignment_to_dict(arow),
                                      "students": students, "per_question": per_question})
+            elif path == "/api/paper-templates":
+                rows = conn.execute(
+                    "SELECT * FROM paper_templates WHERE teacher_id=? ORDER BY id DESC", (tid,)
+                ).fetchall()
+                out = []
+                for r in rows:
+                    try:
+                        rules = json.loads(r["rules_json"] or "{}")
+                        if not isinstance(rules, dict):
+                            rules = {}
+                    except Exception:
+                        rules = {}
+                    out.append({
+                        "id": r["id"], "name": r["name"], "stage": r["stage"] or "",
+                        "rules": rules, "created_at": r["created_at"],
+                    })
+                self.send_json(200, {"ok": True, "templates": out})
+            elif path == "/api/mastery":
+                events = conn.execute(
+                    """SELECT question_id, student_name, is_correct FROM answer_events
+                       WHERE teacher_id=? AND answer_mode='assignment'""",
+                    (tid,),
+                ).fetchall()
+                # question_id → 知识点名列表（一题可挂多知识点，各计一次）
+                kp_map = {}
+                for r in conn.execute(
+                    """SELECT qk.question_id, k.name FROM question_kp qk
+                       JOIN knowledge_points k ON k.id=qk.kp_id WHERE qk.teacher_id=?""",
+                    (tid,),
+                ).fetchall():
+                    kp_map.setdefault(r["question_id"], []).append(r["name"])
+                kp_stats = {}
+                st_stats = {}
+                total_events = 0
+                total_correct = 0
+                for e in events:
+                    ok = int(e["is_correct"] or 0)
+                    total_events += 1
+                    total_correct += ok
+                    names = kp_map.get(e["question_id"]) or ["未标注知识点"]
+                    for name in dict.fromkeys(names):
+                        s = kp_stats.setdefault(name, {"attempted": 0, "correct": 0})
+                        s["attempted"] += 1
+                        s["correct"] += ok
+                    sname = str(e["student_name"] or "")
+                    s = st_stats.setdefault(sname, {"attempted": 0, "correct": 0})
+                    s["attempted"] += 1
+                    s["correct"] += ok
+                def rate(s):
+                    return round(s["correct"] / s["attempted"], 3) if s["attempted"] else 0
+                kps = [{"name": n, "attempted": s["attempted"], "correct": s["correct"], "rate": rate(s)}
+                       for n, s in kp_stats.items()]
+                kps.sort(key=lambda x: -x["attempted"])
+                students = [{"name": n, "attempted": s["attempted"], "correct": s["correct"], "rate": rate(s)}
+                            for n, s in st_stats.items()]
+                students.sort(key=lambda x: (x["rate"], x["name"]))
+                self.send_json(200, {"ok": True, "kps": kps, "students": students, "summary": {
+                    "total_events": total_events,
+                    "total_students": len(st_stats),
+                    "overall_rate": round(total_correct / total_events, 3) if total_events else 0,
+                }})
             else:
                 self.send_error_json(404, "接口不存在")
         except Exception as e:
@@ -1964,6 +2025,29 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json(200, {"ok": True, "id": aid, "status": status})
                 return
 
+            if path == "/api/paper-templates":
+                name = str(data.get("name") or "").strip()[:128]
+                if not name:
+                    self.send_error_json(400, "请填写模板名称")
+                    return
+                rules = data.get("rules")
+                if not isinstance(rules, dict):
+                    self.send_error_json(400, "rules 必须是对象（dict）")
+                    return
+                stage = str(data.get("stage") or "").strip()[:64]
+                stamp = now()
+                conn.execute(
+                    """INSERT INTO paper_templates(teacher_id,name,stage,rules_json,created_at,updated_at)
+                       VALUES(?,?,?,?,?,?)""",
+                    (tid, name, stage, json.dumps(rules, ensure_ascii=False), stamp, stamp),
+                )
+                row = conn.execute(
+                    "SELECT id FROM paper_templates WHERE teacher_id=? ORDER BY id DESC LIMIT 1", (tid,)
+                ).fetchone()
+                conn.commit()
+                self.send_json(200, {"ok": True, "id": row["id"] if row else 0, "name": name})
+                return
+
             self.send_error_json(404, "接口不存在")
         except ValueError as e:
             self.send_error_json(400, str(e))
@@ -2058,6 +2142,17 @@ class Handler(BaseHTTPRequestHandler):
                         os.remove(fp)
                     conn.execute("DELETE FROM materials WHERE teacher_id=? AND id=?", (tid, mid))
                     conn.commit()
+                self.send_json(200, {"ok": True})
+            elif path == "/api/paper-templates":
+                pt_id = int(q.get("id", [0])[0] or 0)
+                row = conn.execute(
+                    "SELECT id FROM paper_templates WHERE id=? AND teacher_id=?", (pt_id, tid)
+                ).fetchone()
+                if not row:
+                    self.send_error_json(404, "模板不存在")
+                    return
+                conn.execute("DELETE FROM paper_templates WHERE id=?", (pt_id,))
+                conn.commit()
                 self.send_json(200, {"ok": True})
             elif path == "/api/assignments":
                 aid = int(q.get("id", [0])[0] or 0)
